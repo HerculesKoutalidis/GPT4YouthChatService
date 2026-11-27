@@ -31,6 +31,12 @@ from qdrant_client import QdrantClient
 
 IS_DOCKER = os.environ.get("RUNNING_IN_DOCKER", "false").lower() == "true"
 QDRANT_URL = "http://qdrant-gptforyouth:6333" if IS_DOCKER else "http://localhost:6343"
+try:  # pick up QDRANT_API_KEY from the project .env when run on the host
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(ROOT, ".env"))
+except ImportError:
+    pass
+QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY") or None
 
 CHILD = "gpt4youth_docs"
 PARENT = "gpt4youth_parents"
@@ -75,7 +81,7 @@ def main():
     ap.add_argument("--search", default=None, help="Preview child->parent expansion for a query.")
     args = ap.parse_args()
 
-    qc = QdrantClient(url=QDRANT_URL)
+    qc = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
     cols = [c.name for c in qc.get_collections().collections]
     for needed in (CHILD, PARENT):
         if needed not in cols:

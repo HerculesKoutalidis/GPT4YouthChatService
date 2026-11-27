@@ -1,21 +1,16 @@
 import os, yaml
-from openai import OpenAI
 from qdrant_client import QdrantClient
 from qdrant_client.models import Prefetch, FusionQuery, Fusion, SparseVector
 
 from .tei_client import embed as tei_embed, rerank as tei_rerank
+from . import llm_providers
+from .llm_providers import VLLM_API_BASE  # noqa: F401  (kept for older imports)
 
 
 # --------------------------------------------------
 # Environment-aware service endpoints
 # --------------------------------------------------
 IS_DOCKER = os.environ.get("RUNNING_IN_DOCKER", "false").lower() == "true"
-
-VLLM_API_BASE = (
-    "http://vllm-engine:8005/v1"
-    if IS_DOCKER
-    else "http://localhost:8005/v1"
-)
 
 QDRANT_URL = (
     "http://qdrant-gptforyouth:6333"
@@ -89,17 +84,15 @@ class ChatEngine:
         -> dedupe hits to their PARENTS (per-doc cap for diversity)
         -> fetch PARENT sections (gpt4youth_parents)     [rich context]
         -> build prompt + deterministic Sources list
-        -> vLLM / Qwen3-14B-AWQ  (streaming, thinking disabled)
+        -> LLM chosen on the admin page (default: local vLLM / Qwen3-14B-AWQ,
+           streaming, thinking disabled; or Mistral / OpenAI / Claude APIs)
     """
 
     def __init__(self):
         self.config = config
 
-        self.client = OpenAI(
-            api_key=os.environ.get("VLLM_API_KEY", ""),
-            base_url=VLLM_API_BASE)
-
-        self.qdrant = QdrantClient(url=QDRANT_URL)
+        self.qdrant = QdrantClient(
+            url=QDRANT_URL, api_key=os.environ.get("QDRANT_API_KEY") or None)
 
         rag = self.config["rag"]
         self.child_collection = rag.get("collection_name", "gpt4youth_docs")
@@ -126,6 +119,13 @@ class ChatEngine:
                 self.use_sparse = False
 
         self.model_name = self.config["llm"]["model_name"]
+        self.default_llm = {
+            "provider": "local",
+            "model": self.model_name,
+            "temperature": self.config["llm"]["temperature"],
+            "max_tokens": self.config["llm"]["max_tokens"],
+            "helpers": "local",
+        }
         self.instructions = self.config["system_instructions"]
 
         # populated on every retrieval, rendered by the UI as citations
@@ -165,12 +165,20 @@ class ChatEngine:
         ).points
 
     def get_context(self, query: str) -> str:
-        self.last_sources = []
-        self.last_context = ""
+        """Back-compat wrapper for the eval scripts. It stores the result on
+        self, so it is NOT safe when one engine is shared by several users
+        (the Streamlit app caches a single engine). The app uses retrieve()."""
+        context, sources = self.retrieve(query)
+        self.last_context, self.last_sources = context, sources
+        return context
+
+    def retrieve(self, query: str):
+        """Return (context_text, sources) for this query without touching
+        shared state, so concurrent users cannot see each other's sources."""
         try:
             child_hits = self._search_children(query)
             if not child_hits:
-                return ""
+                return "", []
 
             # --- rerank stage: cross-encoder re-orders the fused candidates ---
             # bge-reranker scores (query, child_text) jointly, which is far more
@@ -203,7 +211,7 @@ class ChatEngine:
                     break
 
             if not chosen:
-                return ""
+                return "", []
 
             records = self.qdrant.retrieve(
                 collection_name=self.parent_collection,
@@ -233,21 +241,23 @@ class ChatEngine:
                     "matched_excerpt": matched_excerpt.get(pid, ""),
                 })
 
-            self.last_sources = sources
-            self.last_context = "\n\n".join(blocks)
-            return self.last_context
+            return "\n\n".join(blocks), sources
 
         except Exception as e:
             print(f"RAG retrieval failed (Qdrant/TEI offline?): {e}")
-            return ""
+            return "", []
 
-    def format_sources(self) -> str:
+    def format_sources(self, sources=None) -> str:
         """Deterministic Markdown 'Sources' block for the UI to append after the
-        streamed answer. Guarantees citations regardless of the model."""
-        if not self.last_sources:
+        streamed answer. Guarantees citations regardless of the model.
+        Pass the sources returned with the request; the no-argument form reads
+        self.last_sources and is kept only for the eval scripts."""
+        if sources is None:
+            sources = self.last_sources
+        if not sources:
             return ""
         lines = ["", "---", "**Sources**"]
-        for s in self.last_sources:
+        for s in sources:
             line = f"{s['n']}. {s['title']}"
             if s["pages"]:
                 line += f" ({s['pages']})"
@@ -256,7 +266,19 @@ class ChatEngine:
             lines.append(line)
         return "\n".join(lines)
 
-    def _rewrite_query(self, messages: list, current_prompt: str) -> str:
+    def _llm(self, llm=None) -> dict:
+        """Settings for the answer: the admin's choice, else config.yaml."""
+        return {**self.default_llm, **(llm or {})}
+
+    def _helper_llm(self, llm=None) -> dict:
+        """Model for the small calls (query rewrite, titles). Defaults to the
+        local model: fast, free, and no data leaves the server."""
+        chosen = self._llm(llm)
+        if chosen.get("helpers") == "same":
+            return chosen
+        return dict(self.default_llm)
+
+    def _rewrite_query(self, messages: list, current_prompt: str, llm=None) -> str:
         """Turn a possibly-context-dependent last message (e.g. "yes", "the
         second one") into a standalone search query, using the conversation.
 
@@ -285,18 +307,14 @@ class ChatEngine:
             "Standalone search query:"
         )
         try:
-            resp = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=[
+            rewritten = llm_providers.complete(
+                self._helper_llm(llm),
+                [
                     {"role": "system", "content": rewrite_instructions},
                     {"role": "user", "content": user_block},
                 ],
-                temperature=0.0,
                 max_tokens=self.rewrite_max_tokens,
-                stream=False,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
-            rewritten = (resp.choices[0].message.content or "").strip()
             # Guard against a degenerate/empty rewrite.
             if len(rewritten) < 3:
                 return self._build_retrieval_query(messages, current_prompt)
@@ -311,7 +329,7 @@ class ChatEngine:
         return " ".join(recent)
     
 
-    def generate_title(self, first_user_message: str) -> str:
+    def generate_title(self, first_user_message: str, llm=None) -> str:
         """Short (3-6 word) conversation title from the first user message.
         One cheap, deterministic, non-streamed call on the same vLLM model
         (thinking disabled), mirroring _rewrite_query. Returns "" on any
@@ -328,18 +346,14 @@ class ChatEngine:
             "title, in the same language as the user's message."
         )
         try:
-            resp = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=[
+            title = llm_providers.complete(
+                self._helper_llm(llm),
+                [
                     {"role": "system", "content": title_instructions},
                     {"role": "user", "content": text[:1000]},
                 ],
-                temperature=0.0,
                 max_tokens=35,
-                stream=False,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
-            title = (resp.choices[0].message.content or "").strip()
             # keep first line only; strip a stray "Title:" prefix / quotes / period
             title = title.splitlines()[0].strip() if title else ""
             if title.lower().startswith("title:"):
@@ -352,12 +366,23 @@ class ChatEngine:
     # ---------------------------------------------------------------
     # Generation
     # ---------------------------------------------------------------
-    def get_llm_response(self, messages, prompt):
+    def get_llm_response(self, messages, prompt, llm=None):
+        """Back-compat for the eval scripts: returns only the text stream and
+        leaves the sources on self.last_sources (not safe for concurrent users)."""
+        stream, sources = self.get_llm_response_with_sources(messages, prompt, llm)
+        self.last_sources = sources
+        return stream
+
+    def get_llm_response_with_sources(self, messages, prompt, llm=None):
+        """Return (text_stream, sources) for this request only. Used by the UI,
+        where one cached engine serves every user at the same time.
+        text_stream yields str chunks; after iterating, text_stream.meta has
+        the model and token counts. `llm` overrides config.yaml (admin page)."""
         if self.use_query_rewrite:
-            retrieval_query = self._rewrite_query(messages, prompt)
+            retrieval_query = self._rewrite_query(messages, prompt, llm)
         else:
             retrieval_query = self._build_retrieval_query(messages, prompt)
-        context_data = self.get_context(retrieval_query)
+        context_data, sources = self.retrieve(retrieval_query)
 
         enhanced_prompt = (
             "Use the retrieved material below to give concrete, youth-work-specific help. "
@@ -388,11 +413,5 @@ class ChatEngine:
             + [{"role": "user", "content": enhanced_prompt}]
         )
 
-        return self.client.chat.completions.create(
-            model=self.model_name,
-            messages=api_messages,
-            temperature=self.config["llm"]["temperature"],
-            max_tokens=self.config["llm"]["max_tokens"],
-            stream=True,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},  # Qwen3 only
-        )
+        stream = llm_providers.stream_chat(self._llm(llm), api_messages)
+        return stream, sources

@@ -9,6 +9,9 @@ ENV PYTHONPATH="${PYTHONPATH}:/app"
 # Copy requirements and install them
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# The app talks to Claude through the current Anthropic SDK. requirements.txt
+# pins anthropic 0.71.0 for vllm, which this container does not run.
+RUN pip install --no-cache-dir "anthropic==2.14.0"
 
 # Copy the rest of your app code and images
 COPY . .

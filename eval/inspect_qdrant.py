@@ -31,6 +31,12 @@ from qdrant_client import QdrantClient  # noqa: E402
 
 IS_DOCKER = os.environ.get("RUNNING_IN_DOCKER", "false").lower() == "true"
 QDRANT_URL = "http://qdrant-gptforyouth:6333" if IS_DOCKER else "http://localhost:6343"
+try:  # pick up QDRANT_API_KEY from the project .env when run on the host
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(str(ROOT), ".env"))
+except ImportError:
+    pass
+QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY") or None
 
 
 def type_name(v):
@@ -114,7 +120,7 @@ def main():
     ap.add_argument("--search", default=None, help="Optional test query.")
     args = ap.parse_args()
 
-    client = QdrantClient(url=QDRANT_URL)
+    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
 
     print(f"Connected to {QDRANT_URL}")
     cols = [c.name for c in client.get_collections().collections]

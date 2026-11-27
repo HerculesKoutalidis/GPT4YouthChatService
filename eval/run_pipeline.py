@@ -96,8 +96,7 @@ def generate_answer(engine: ChatEngine, question: str) -> str:
     messages = [{"role": "system", "content": engine.instructions}]
     stream = engine.get_llm_response(messages, question)
     parts = []
-    for chunk in stream:
-        delta = chunk.choices[0].delta.content
+    for delta in stream:  # the engine yields text chunks
         if delta:
             parts.append(delta)
     return "".join(parts).strip()

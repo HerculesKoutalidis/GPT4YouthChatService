@@ -62,6 +62,12 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 RAW_PDF_DIR = os.path.join(BASE_DIR, "data", "raw_pdfs")
 CATALOG_PATH = os.path.join(BASE_DIR, "data", "metadata", "docs_catalog.xlsx")
 QDRANT_URL = "http://localhost:6343"
+try:  # pick up QDRANT_API_KEY from the project .env when run on the host
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(BASE_DIR, ".env"))
+except ImportError:
+    pass
+QDRANT_API_KEY = os.environ.get("QDRANT_API_KEY") or None
 
 CHILD_COLLECTION = "gpt4youth_docs"
 PARENT_COLLECTION = "gpt4youth_parents"
@@ -280,7 +286,7 @@ def main():
         # bge-m3 via TEI (GPU). tei_embed batches internally (<=32/request).
         return tei_embed(texts)
 
-    qc = QdrantClient(url=QDRANT_URL, timeout=180)
+    qc = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=180)
     ensure_child_collection(qc, CHILD_COLLECTION, dim, args.reset)
     ensure_parent_collection(qc, PARENT_COLLECTION, dim, args.reset)
 

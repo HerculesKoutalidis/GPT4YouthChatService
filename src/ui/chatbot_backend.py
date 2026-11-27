@@ -8,6 +8,8 @@ from src.engine.rag_engine import config
 # script's directory on sys.path, so a plain import works. If your setup runs
 # everything as the `src` package, change this to: from src.ui import chat_store as store
 import chat_store as store
+import access_store as access
+import admin_pages
 
 # --- Page Config (MUST BE FIRST) ---
 st.set_page_config(page_title="GPT4Youth Assistant", layout="wide")
@@ -31,6 +33,7 @@ def load_engine():
 @st.cache_resource
 def init_store():
     store.init_db()
+    access.init_access()
     return True
 
 
@@ -38,26 +41,32 @@ engine = load_engine()
 init_store()
 
 
-# --- Identity seam ------------------------------------------------------------
-# TEMPORARY until Keycloak / oauth2-proxy is in front of the app (Step 6).
-# Once oauth2-proxy is wired, it injects the identity as a request header
-# (typically X-Auth-Request-Email / X-Forwarded-Email). st.context.headers
-# (public since Streamlit v1.37.0) exposes those, so this function becomes the
-# ONLY place that changes — the rest of the app already keys everything on
-# whatever string this returns.
+# --- Identity -----------------------------------------------------------------
+# oauth2-proxy (v7.7.1) STRIPS any client-sent X-Forwarded-Email / X-Forwarded-User
+# from the incoming request and then sets them from the validated Keycloak token,
+# so only those two headers can be trusted. X-Auth-Request-* headers are NOT
+# stripped on the way upstream (set_xauthrequest only adds them to responses),
+# so a logged-in user could forge them: never read them here.
+TRUSTED_IDENTITY_HEADERS = ("X-Forwarded-Email", "X-Forwarded-User")
+
+
 def get_current_user() -> str:
     try:
         headers = getattr(st.context, "headers", None)
         if headers:
-            for h in ("X-Auth-Request-Email", "X-Forwarded-Email", "X-Forwarded-User"):
-                val = headers.get(h)
+            for h in TRUSTED_IDENTITY_HEADERS:
+                val = (headers.get(h) or "").strip()
                 if val:
                     return val
     except Exception:
         pass
-    if os.environ.get("GPT4YOUTH_DEV_USER"):
-        return os.environ["GPT4YOUTH_DEV_USER"]
-    return st.session_state.get("dev_user_field", "dev_user")
+    # Local development without oauth2-proxy only. Leave unset in production.
+    dev_user = os.environ.get("GPT4YOUTH_DEV_USER", "").strip()
+    if dev_user:
+        return dev_user
+    # No trusted identity: refuse rather than fall back to a shared account.
+    st.error("We could not confirm who you are. Please reload the page or log in again.")
+    st.stop()
 
 
 # --- Title helpers ------------------------------------------------------------
@@ -67,7 +76,7 @@ def make_title(first_user_message: str) -> str:
     text = (first_user_message or "").strip()
     try:
         if hasattr(engine, "generate_title"):
-            llm_title = engine.generate_title(text)
+            llm_title = engine.generate_title(text, admin_pages.current_llm(engine))
             if llm_title and llm_title.strip():
                 return llm_title.strip()
     except Exception:
@@ -108,15 +117,19 @@ def process_query(prompt):
     with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
         message_placeholder = st.empty()
         full_response = ""
+        stream = None
         try:
-            stream = engine.get_llm_response(st.session_state.messages, prompt)
-            for chunk in stream:
-                if chunk.choices[0].delta.content:
-                    full_response += chunk.choices[0].delta.content
-                    message_placeholder.markdown(full_response + "")
+            # sources belong to THIS request; the engine object is shared by all users.
+            # The model is whatever an admin chose on the Model page (default: local vLLM).
+            llm = admin_pages.current_llm(engine)
+            stream, sources = engine.get_llm_response_with_sources(st.session_state.messages, prompt, llm)
+            for text in stream:
+                full_response += text
+                message_placeholder.markdown(full_response + "")
+            access.log_usage(user_id, st.session_state.conversation_id, stream.meta, ok=True)
 
             # append deterministic citations (guaranteed, not model-dependent)
-            sources_md = engine.format_sources()
+            sources_md = engine.format_sources(sources)
             if sources_md:
                 full_response += "\n" + sources_md
 
@@ -127,7 +140,10 @@ def process_query(prompt):
             if st.session_state.conversation_id:
                 store.append_message(st.session_state.conversation_id, "assistant", full_response, user_id)
         except Exception as e:
-            st.error(f"Engine Error: {e}")
+            if stream is not None:
+                access.log_usage(user_id, st.session_state.conversation_id, stream.meta, ok=False)
+            print(f"Engine error: {type(e).__name__}: {e}")
+            st.error("Sorry, the assistant could not answer just now. Please try again in a moment.")
 
 
 # --- Session State (init) -----------------------------------------------------
@@ -142,9 +158,65 @@ if "needs_title" not in st.session_state:
 if "dev_user_field" not in st.session_state:
     st.session_state.dev_user_field = "dev_user"
 
+def logout_button(key: str = "logout") -> None:
+    if st.button("⏻ Log out", use_container_width=True, key=key):
+        # 1. Clear oauth2-proxy session, then
+        # 2. Redirect to Keycloak logout so the IdP session is also terminated.
+        #    post_logout_redirect_uri brings the user back to the app (→ fresh login).
+        _KC_LOGOUT = (
+            "https://keycloak.toolbox.epu.ntua.gr/realms/GPT4YOUTH1"
+            "/protocol/openid-connect/logout"
+            "?client_id=chatbot_service"
+            "&post_logout_redirect_uri=https://gpt4youth.gpu.epu.ntua.gr"
+        )
+        # oauth2-proxy's /oauth2/sign_out accepts ?rd= to redirect after clearing its cookie
+        _LOGOUT_URL = f"/oauth2/sign_out?rd={_KC_LOGOUT}"
+        st.markdown(
+            f'<meta http-equiv="refresh" content="0;url={_LOGOUT_URL}">',
+            unsafe_allow_html=True,
+        )
+
+
 user_id = get_current_user()
 
+# --- Access gate --------------------------------------------------------------
+# Sign-up is open in Keycloak; using the assistant needs an admin's approval.
+me = access.ensure_user(user_id)
+if me["status"] != "approved":
+    st.markdown("<div style='text-align:center'><h1>GPT4Youth Chat</h1></div>", unsafe_allow_html=True)
+    if me["status"] == "pending":
+        st.info(
+            f"Thanks for signing up, **{user_id}**. An administrator needs to approve your "
+            "account before you can use the assistant. Please check back later."
+        )
+    else:
+        st.warning("Your access to the assistant has been removed. Contact the GPT4Youth team "
+                   "if you think this is a mistake.")
+    with st.sidebar:
+        st.caption(f"Logged in as: **{user_id}**")
+        logout_button()
+    st.stop()
+
+is_admin = me["role"] == "admin"
+
 # --- SIDEBAR: conversations ---------------------------------------------------
+with st.sidebar:
+    view = "Chat"
+    if is_admin:
+        _pending = access.count_pending()
+        view = st.segmented_control(
+            "View", ["Chat", "Admin"], default="Chat", key="view",
+            format_func=lambda v: f"Admin ({_pending})" if v == "Admin" and _pending else v,
+        ) or "Chat"
+        st.divider()
+
+if view == "Admin":
+    with st.sidebar:
+        st.caption(f"Logged in as: **{user_id}** (admin)")
+        logout_button()
+    admin_pages.render(user_id, engine)
+    st.stop()
+
 with st.sidebar:
     st.markdown("## Conversations")
 
@@ -196,22 +268,7 @@ with st.sidebar:
     # --- User info & Logout ---
     st.divider()
     st.caption(f"Logged in as: **{user_id}**")
-    if st.button("⏻ Log out", use_container_width=True):
-        # 1. Clear oauth2-proxy session, then
-        # 2. Redirect to Keycloak logout so the IdP session is also terminated.
-        #    post_logout_redirect_uri brings the user back to the app (→ fresh login).
-        _KC_LOGOUT = (
-            "https://keycloak.toolbox.epu.ntua.gr/realms/GPT4YOUTH1"
-            "/protocol/openid-connect/logout"
-            "?client_id=chatbot_service"
-            "&post_logout_redirect_uri=https://gpt4youth.gpu.epu.ntua.gr"
-        )
-        # oauth2-proxy's /oauth2/sign_out accepts ?rd= to redirect after clearing its cookie
-        _LOGOUT_URL = f"/oauth2/sign_out?rd={_KC_LOGOUT}"
-        st.markdown(
-            f'<meta http-equiv="refresh" content="0;url={_LOGOUT_URL}">',
-            unsafe_allow_html=True,
-        )
+    logout_button()
 
 
 # --- CUSTOM HEADER (centered image, aligned with the title) ---
