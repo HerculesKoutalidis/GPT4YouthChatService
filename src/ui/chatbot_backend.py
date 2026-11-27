@@ -9,6 +9,8 @@ from src.engine.rag_engine import config
 # everything as the `src` package, change this to: from src.ui import chat_store as store
 import chat_store as store
 import access_store as access
+import connection_store as cs
+import profile_store as ps
 import admin_pages
 
 # --- Page Config (MUST BE FIRST) ---
@@ -34,6 +36,8 @@ def load_engine():
 def init_store():
     store.init_db()
     access.init_access()
+    cs.init_connections(config["llm"]["model_name"])
+    ps.init_profiles(engine.default_profile)
     return True
 
 
@@ -76,7 +80,8 @@ def make_title(first_user_message: str) -> str:
     text = (first_user_message or "").strip()
     try:
         if hasattr(engine, "generate_title"):
-            llm_title = engine.generate_title(text, admin_pages.current_llm(engine))
+            llm_title = engine.generate_title(text, admin_pages.current_llm(engine),
+                                              ps.live(engine.default_profile))
             if llm_title and llm_title.strip():
                 return llm_title.strip()
     except Exception:
@@ -122,7 +127,10 @@ def process_query(prompt):
             # sources belong to THIS request; the engine object is shared by all users.
             # The model is whatever an admin chose on the Model page (default: local vLLM).
             llm = admin_pages.current_llm(engine)
-            stream, sources = engine.get_llm_response_with_sources(st.session_state.messages, prompt, llm)
+            # Instructions and search settings: the version an admin published.
+            profile = ps.live(engine.default_profile)
+            stream, sources = engine.get_llm_response_with_sources(
+                st.session_state.messages, prompt, llm, profile)
             for text in stream:
                 full_response += text
                 message_placeholder.markdown(full_response + "")
@@ -197,7 +205,7 @@ if me["status"] != "approved":
         logout_button()
     st.stop()
 
-is_admin = me["role"] == "admin"
+is_admin = me["role"] in ("admin", "editor")  # editors see the Assistant tab only
 
 # --- SIDEBAR: conversations ---------------------------------------------------
 with st.sidebar:
@@ -212,9 +220,9 @@ with st.sidebar:
 
 if view == "Admin":
     with st.sidebar:
-        st.caption(f"Logged in as: **{user_id}** (admin)")
+        st.caption(f"Logged in as: **{user_id}** ({me['role']})")
         logout_button()
-    admin_pages.render(user_id, engine)
+    admin_pages.render(user_id, engine, me["role"])
     st.stop()
 
 with st.sidebar:

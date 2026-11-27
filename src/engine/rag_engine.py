@@ -65,6 +65,67 @@ def _format_pages(ps, pe):
 
 
 # --------------------------------------------------
+# Assistant profile: everything an admin can tune from the Admin page.
+# These are the factory defaults; published versions live in the database
+# (src/ui/profile_store.py) and are passed in per request as `profile`.
+# --------------------------------------------------
+DEFAULT_ANSWER_GUIDANCE = (
+    "Use the retrieved material below to give concrete, youth-work-specific help. "
+    "The material comes from real youth-work manuals and EU programme guides; draw "
+    "specific methods, activities, structures, rules, and procedures from it rather "
+    "than giving generic advice. When you describe an activity from the material, "
+    "include ALL its steps, timing, materials, and facilitator notes so the youth "
+    "worker can run it directly — do not just name it and say 'see manual X'. "
+    "When a method or fact comes from the material, cite its source naturally (e.g. "
+    "\"the Compass manual suggests...\"). If you go beyond the material, present it as "
+    "general best practice WITHOUT naming a manual, and never invent figures, page "
+    "numbers, or rules that aren't in the material.\n\n"
+    "Retrieved material:\n{material}\n\n"
+    "User question:\n{question}\n\n"
+    "If the material doesn't cover the question, say so briefly and fall back to "
+    "general best practice, framed as professional advice. "
+    "If the user previously asked for something and now wants an alternative, use "
+    "a DIFFERENT activity type and DIFFERENT source manuals from what you already suggested."
+)
+
+DEFAULT_REWRITE_INSTRUCTIONS = (
+    "You rewrite the user's latest message into a single, self-contained "
+    "search query for a document retrieval system about EU youth work, "
+    "Erasmus+ and non-formal education. Resolve references (pronouns, "
+    "\"yes\", \"the first one\") using the conversation. Keep the user's "
+    "own key terms and acronyms. Output ONLY the query, no quotes, no preamble."
+)
+
+DEFAULT_TITLE_INSTRUCTIONS = (
+    "You write a very short title (3 to 6 words) summarizing the topic "
+    "of the user's message, for a list of past conversations in a "
+    "youth-work assistant (EU youth work, Erasmus+, non-formal education). "
+    "No quotes, no trailing punctuation, no preamble. Reply with ONLY the "
+    "title, in the same language as the user's message."
+)
+
+
+def default_profile(cfg: dict) -> dict:
+    rag = cfg["rag"]
+    return {
+        "system_instructions": cfg["system_instructions"],
+        "answer_guidance": DEFAULT_ANSWER_GUIDANCE,
+        "rewrite_instructions": DEFAULT_REWRITE_INSTRUCTIONS,
+        "title_instructions": DEFAULT_TITLE_INSTRUCTIONS,
+        "max_history": int(cfg["llm"]["max_history"]),
+        "retrieve_top_k": int(rag.get("retrieve_top_k", 50)),
+        "sparse_top_k": int(rag.get("sparse_top_k", 50)),
+        "hybrid_top_k": int(rag.get("hybrid_top_k", 50)),
+        "use_sparse": bool(rag.get("use_sparse", True)),
+        "use_reranker": bool(rag.get("use_reranker", True)),
+        "max_parents": int(rag.get("max_parents", 4)),
+        "max_parents_per_doc": int(rag.get("max_parents_per_doc", 2)),
+        "use_query_rewrite": bool(rag.get("use_query_rewrite", True)),
+        "rewrite_max_tokens": int(rag.get("rewrite_max_tokens", 80)),
+    }
+
+
+# --------------------------------------------------
 # Chat Engine
 # --------------------------------------------------
 
@@ -106,21 +167,25 @@ class ChatEngine:
         self.max_parents_per_doc = rag.get("max_parents_per_doc", 2)
         self.use_query_rewrite = rag.get("use_query_rewrite", True)
         self.rewrite_max_tokens = rag.get("rewrite_max_tokens", 80)
+        # Admin-tunable settings; a request may pass its own (published or draft).
+        self.default_profile = default_profile(self.config)
 
-        # Sparse query encoder (BM25, CPU, tiny). Loaded lazily so the engine
-        # still starts (dense-only) if fastembed isn't installed.
+        # Sparse query encoder (BM25, CPU, tiny). Loaded even when config.yaml
+        # turns hybrid search off, so an admin can switch it on at run time;
+        # without fastembed the engine runs dense-only.
         self._sparse_model = None
-        if self.use_sparse:
-            try:
-                from fastembed import SparseTextEmbedding
-                self._sparse_model = SparseTextEmbedding(model_name=SPARSE_MODEL_ID)
-            except Exception as e:
-                print(f"Sparse encoder unavailable ({e}); falling back to dense-only.")
-                self.use_sparse = False
+        try:
+            from fastembed import SparseTextEmbedding
+            self._sparse_model = SparseTextEmbedding(model_name=SPARSE_MODEL_ID)
+        except Exception as e:
+            print(f"Sparse encoder unavailable ({e}); falling back to dense-only.")
+            self.use_sparse = False
 
         self.model_name = self.config["llm"]["model_name"]
         self.default_llm = {
-            "provider": "local",
+            "type": "local",
+            "conn_id": "local",
+            "conn_name": "Local (vLLM)",
             "model": self.model_name,
             "temperature": self.config["llm"]["temperature"],
             "max_tokens": self.config["llm"]["max_tokens"],
@@ -135,24 +200,28 @@ class ChatEngine:
     # ---------------------------------------------------------------
     # Retrieval: hybrid child search -> rerank -> parent expansion
     # ---------------------------------------------------------------
-    def _search_children(self, query: str):
+    def _p(self, profile=None) -> dict:
+        """This request's settings: the given profile over the defaults."""
+        return {**self.default_profile, **(profile or {})}
+
+    def _search_children(self, query: str, p: dict):
         """Return child hits: hybrid (dense+sparse, RRF) or dense-only."""
         qvec = tei_embed(query)  # bge-m3, 1024-dim (GPU via tei-embeddings)
 
-        if self.use_sparse and self._sparse_model is not None:
+        if p["use_sparse"] and self._sparse_model is not None:
             sq = next(iter(self._sparse_model.query_embed(query)))
             return self.qdrant.query_points(
                 collection_name=self.child_collection,
                 prefetch=[
                     Prefetch(query=qvec, using=DENSE_NAME,
-                             limit=self.retrieve_top_k),
+                             limit=p["retrieve_top_k"]),
                     Prefetch(query=SparseVector(indices=sq.indices.tolist(),
                                                 values=sq.values.tolist()),
                              using=SPARSE_NAME,
-                             limit=self.sparse_top_k),
+                             limit=p["sparse_top_k"]),
                 ],
                 query=FusionQuery(fusion=Fusion.RRF),
-                limit=self.hybrid_top_k,
+                limit=p["hybrid_top_k"],
                 with_payload=True,
             ).points
 
@@ -160,7 +229,7 @@ class ChatEngine:
             collection_name=self.child_collection,
             query=qvec,
             using=DENSE_NAME,
-            limit=self.retrieve_top_k,
+            limit=p["retrieve_top_k"],
             with_payload=True,
         ).points
 
@@ -172,11 +241,12 @@ class ChatEngine:
         self.last_context, self.last_sources = context, sources
         return context
 
-    def retrieve(self, query: str):
+    def retrieve(self, query: str, profile=None):
         """Return (context_text, sources) for this query without touching
         shared state, so concurrent users cannot see each other's sources."""
+        p = self._p(profile)
         try:
-            child_hits = self._search_children(query)
+            child_hits = self._search_children(query, p)
             if not child_hits:
                 return "", []
 
@@ -184,7 +254,7 @@ class ChatEngine:
             # bge-reranker scores (query, child_text) jointly, which is far more
             # accurate than fusion rank alone. If the reranker is unreachable we
             # fall back to the fused order rather than losing context entirely.
-            if self.use_reranker:
+            if p["use_reranker"]:
                 try:
                     texts = [(h.payload or {}).get("text", "") for h in child_hits]
                     ranked = tei_rerank(query, texts)  # [{"index","score"}...] best-first
@@ -202,12 +272,12 @@ class ChatEngine:
                 fname = pl.get("file_name", "")
                 if not pid or pid in chosen:
                     continue
-                if per_doc.get(fname, 0) >= self.max_parents_per_doc:
+                if per_doc.get(fname, 0) >= p["max_parents_per_doc"]:
                     continue
                 chosen.append(pid)
                 matched_excerpt[pid] = pl.get("text", "").strip()
                 per_doc[fname] = per_doc.get(fname, 0) + 1
-                if len(chosen) >= self.max_parents:
+                if len(chosen) >= p["max_parents"]:
                     break
 
             if not chosen:
@@ -278,13 +348,14 @@ class ChatEngine:
             return chosen
         return dict(self.default_llm)
 
-    def _rewrite_query(self, messages: list, current_prompt: str, llm=None) -> str:
+    def _rewrite_query(self, messages: list, current_prompt: str, llm=None, profile=None) -> str:
         """Turn a possibly-context-dependent last message (e.g. "yes", "the
         second one") into a standalone search query, using the conversation.
 
         Uses the same vLLM model (no extra infra). Deterministic (temp 0),
         non-streamed, thinking disabled. Falls back to the plain concatenation
         if anything goes wrong or there\'s no real history to fold in."""
+        p = self._p(profile)
         history = [m for m in messages[1:] if m["role"] in ("user", "assistant")]
         # Nothing to disambiguate against -> concatenation (== old behaviour).
         if not history:
@@ -292,15 +363,9 @@ class ChatEngine:
 
         convo = "\n".join(
             f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
-            for m in history[-(2 * self.config['llm']['max_history']):]
+            for m in history[-(2 * p['max_history']):]
         )
-        rewrite_instructions = (
-            "You rewrite the user\'s latest message into a single, self-contained "
-            "search query for a document retrieval system about EU youth work, "
-            "Erasmus+ and non-formal education. Resolve references (pronouns, "
-            "\"yes\", \"the first one\") using the conversation. Keep the user\'s "
-            "own key terms and acronyms. Output ONLY the query, no quotes, no preamble."
-        )
+        rewrite_instructions = p["rewrite_instructions"]
         user_block = (
             f"Conversation so far:\n{convo}\n\n"
             f"Latest user message:\n{current_prompt}\n\n"
@@ -313,7 +378,7 @@ class ChatEngine:
                     {"role": "system", "content": rewrite_instructions},
                     {"role": "user", "content": user_block},
                 ],
-                max_tokens=self.rewrite_max_tokens,
+                max_tokens=p["rewrite_max_tokens"],
             )
             # Guard against a degenerate/empty rewrite.
             if len(rewritten) < 3:
@@ -329,7 +394,7 @@ class ChatEngine:
         return " ".join(recent)
     
 
-    def generate_title(self, first_user_message: str, llm=None) -> str:
+    def generate_title(self, first_user_message: str, llm=None, profile=None) -> str:
         """Short (3-6 word) conversation title from the first user message.
         One cheap, deterministic, non-streamed call on the same vLLM model
         (thinking disabled), mirroring _rewrite_query. Returns "" on any
@@ -338,13 +403,7 @@ class ChatEngine:
         if not text:
             return ""
 
-        title_instructions = (
-            "You write a very short title (3 to 6 words) summarizing the topic "
-            "of the user's message, for a list of past conversations in a "
-            "youth-work assistant (EU youth work, Erasmus+, non-formal education). "
-            "No quotes, no trailing punctuation, no preamble. Reply with ONLY the "
-            "title, in the same language as the user's message."
-        )
+        title_instructions = self._p(profile)["title_instructions"]
         try:
             title = llm_providers.complete(
                 self._helper_llm(llm),
@@ -373,38 +432,29 @@ class ChatEngine:
         self.last_sources = sources
         return stream
 
-    def get_llm_response_with_sources(self, messages, prompt, llm=None):
+    def get_llm_response_with_sources(self, messages, prompt, llm=None, profile=None):
         """Return (text_stream, sources) for this request only. Used by the UI,
         where one cached engine serves every user at the same time.
         text_stream yields str chunks; after iterating, text_stream.meta has
         the model and token counts. `llm` overrides config.yaml (admin page)."""
-        if self.use_query_rewrite:
-            retrieval_query = self._rewrite_query(messages, prompt, llm)
+        p = self._p(profile)
+        if p["use_query_rewrite"]:
+            retrieval_query = self._rewrite_query(messages, prompt, llm, p)
         else:
             retrieval_query = self._build_retrieval_query(messages, prompt)
-        context_data, sources = self.retrieve(retrieval_query)
+        context_data, sources = self.retrieve(retrieval_query, p)
 
+        # str.replace, not format(): the material and the question may hold braces.
         enhanced_prompt = (
-            "Use the retrieved material below to give concrete, youth-work-specific help. "
-            "The material comes from real youth-work manuals and EU programme guides; draw "
-            "specific methods, activities, structures, rules, and procedures from it rather "
-            "than giving generic advice. When you describe an activity from the material, "
-            "include ALL its steps, timing, materials, and facilitator notes so the youth "
-            "worker can run it directly — do not just name it and say 'see manual X'. "
-            "When a method or fact comes from the material, cite its source naturally (e.g. "
-            "\"the Compass manual suggests...\"). If you go beyond the material, present it as "
-            "general best practice WITHOUT naming a manual, and never invent figures, page "
-            "numbers, or rules that aren't in the material.\n\n"
-            f"Retrieved material:\n{context_data if context_data else '(nothing retrieved)'}\n\n"
-            f"User question:\n{prompt}\n\n"
-            "If the material doesn't cover the question, say so briefly and fall back to "
-            "general best practice, framed as professional advice. "
-            "If the user previously asked for something and now wants an alternative, use "
-            "a DIFFERENT activity type and DIFFERENT source manuals from what you already suggested."
+            p["answer_guidance"]
+            .replace("{material}", context_data if context_data else "(nothing retrieved)")
+            .replace("{question}", prompt)
         )
 
-        max_history = self.config["llm"]["max_history"]
-        system_message = messages[:1]
+        max_history = p["max_history"]
+        # The system message always comes from this request's profile, so a
+        # published change applies to conversations already under way.
+        system_message = [{"role": "system", "content": p["system_instructions"]}]
         conversation_history = messages[1:-1][-(2 * max_history):]
 
         api_messages = (

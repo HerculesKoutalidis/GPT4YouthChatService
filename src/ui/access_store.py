@@ -12,7 +12,7 @@ connection pattern.
 
 Tables
 ------
-users(user_id PK, status pending|approved|revoked, role user|admin,
+users(user_id PK, status pending|approved|revoked, role user|editor|admin,
       created_at, last_seen, decided_by, decided_at, note)
 settings(key PK, value JSON, updated_at, updated_by)
 audit_log(id, ts, actor, action, target, detail)
@@ -29,7 +29,7 @@ import time
 from chat_store import _connect
 
 STATUSES = ("pending", "approved", "revoked")
-ROLES = ("user", "admin")
+ROLES = ("user", "editor", "admin")  # editor: assistant settings only
 LAST_SEEN_EVERY = 300  # seconds between last_seen writes for one user
 
 
@@ -175,8 +175,8 @@ def set_role(target: str, role: str, actor: str) -> str | None:
         row = conn.execute("SELECT status FROM users WHERE user_id=?", (target,)).fetchone()
         if row is None:
             return "No such user."
-        if role == "admin" and row["status"] != "approved":
-            return "Approve the user before making them an admin."
+        if role != "user" and row["status"] != "approved":
+            return f"Approve the user before making them an {role}."
         conn.execute("UPDATE users SET role=? WHERE user_id=?", (role, target))
         _audit(conn, actor, f"role:{role}", target, "")
     return None
@@ -263,3 +263,8 @@ def usage_overview(days: int = 30) -> dict:
             "(SELECT COUNT(*) FROM messages WHERE role='user') AS questions").fetchone())
     return {"users": users, "per_day": per_day, "per_model": per_model,
             "top_users": top_users, "totals": totals}
+
+
+def audit(actor: str, action: str, target: str | None = None, detail: str = "") -> None:
+    with _connect() as conn:
+        _audit(conn, actor, action, target, detail)

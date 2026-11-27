@@ -118,8 +118,10 @@ services:
       - STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
       # Admins (comma-separated login emails); everyone else waits for approval.
       - GPT4YOUTH_ADMINS=${GPT4YOUTH_ADMINS:-}
-      # Optional hosted model APIs, chosen on the admin page. Leave unset to keep
-      # all traffic on the local vLLM model.
+      # Master key that encrypts the API keys admins enter on the Admin page.
+      - GPT4YOUTH_SECRET_KEY=${GPT4YOUTH_SECRET_KEY:-}
+      # Optional: provider keys from .env are imported once as connections.
+      # Normally keys are added on the Admin page instead.
       - MISTRAL_API_KEY=${MISTRAL_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
