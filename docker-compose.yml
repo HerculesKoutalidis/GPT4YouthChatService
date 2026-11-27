@@ -17,7 +17,7 @@ services:
       - VLLM_API_KEY=${VLLM_API_KEY}
     volumes:
       # This mounts your host's HF cache so the container doesn't re-download the model
-      - ~/.cache/huggingface:/root/.cache/huggingface
+      - ${HF_CACHE_DIR:?set HF_CACHE_DIR in .env}:/root/.cache/huggingface
     deploy:
       resources:
         reservations:
