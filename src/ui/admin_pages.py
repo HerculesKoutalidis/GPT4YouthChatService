@@ -2,27 +2,27 @@
 admin_pages.py: the admin area (users, models, assistant, usage, activity log).
 
 Rendered by chatbot_backend.py only for role 'admin' (every tab) or 'editor'
-(the Assistant tab only); every action re-checks that on the same script run.
+(the Assistant and Library tabs); every action re-checks that on the same script run.
 """
 
 from __future__ import annotations
 
 import time
-from datetime import datetime
 
 import streamlit as st
 
 import access_store as access
+import console_pages as console
+import timefmt
 import connection_store as cs
 import profile_store as ps
+from library_pages import library_tab
 from src.engine import llm_providers as lp
 
 
 
 def _fmt(ts) -> str:
-    if not ts:
-        return ""
-    return datetime.fromtimestamp(ts).strftime("%d/%m/%Y %H:%M")
+    return timefmt.fmt(ts)
 
 
 def current_llm(engine) -> dict:
@@ -465,34 +465,76 @@ def _usage_tab() -> None:
         st.caption("No answers recorded yet (recording starts with this version).")
 
     st.subheader("Most active users")
-    st.dataframe([{"User": r["user_id"], "Questions": r["questions"],
-                   "Last question": _fmt(r["last_question"])} for r in data["top_users"]],
-                 use_container_width=True, hide_index=True)
+    top = [{"User": r["user_id"], "Questions": r["questions"],
+            "Last question": _fmt(r["last_question"])} for r in data["top_users"]]
+    st.dataframe(top, use_container_width=True, hide_index=True)
+
+    st.subheader("Downloads")
+    st.caption(f"The last {days or 30} days, as CSV files that open in Excel. Times are Athens time.")
+    d = days or 30
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        console.csv_download("Questions per day", [{"Day": "/".join(reversed(r["day"].split("-"))),
+                             "Questions": r["questions"],
+                             "Active users": r["active_users"]} for r in data["per_day"]],
+                             f"gpt4youth-questions-per-day-{d}d.csv", "csv_day")
+    with c2:
+        console.csv_download("Answers by model", [{
+            "Provider": r["provider"], "Model": r["model"], "Answers": r["answers"],
+            "Errors": r["errors"], "Input tokens": r["input_tokens"],
+            "Output tokens": r["output_tokens"],
+            "Average time (s)": round((r["avg_latency_ms"] or 0) / 1000, 1)} for r in data["per_model"]],
+            f"gpt4youth-answers-by-model-{d}d.csv", "csv_model")
+    with c3:
+        console.csv_download("Most active users", top, f"gpt4youth-active-users-{d}d.csv", "csv_users")
+    with c4:
+        console.csv_download("Every answer", [{
+            "When": _fmt(r["ts"]), "User": r["user_id"], "Conversation": r["conversation_id"] or "",
+            "Provider": r["provider"], "Model": r["model"], "Input tokens": r["input_tokens"],
+            "Output tokens": r["output_tokens"], "Seconds": round((r["latency_ms"] or 0) / 1000, 1),
+            "Answered": "yes" if r["ok"] else "no"} for r in access.usage_rows(d)],
+            f"gpt4youth-answers-{d}d.csv", "csv_all")
 
 
 def _audit_tab() -> None:
-    st.dataframe([{"When": _fmt(r["ts"]), "Who": r["actor"], "Action": r["action"],
-                   "User": r["target"] or "", "Detail": r["detail"] or ""}
-                  for r in access.recent_audit()], use_container_width=True, hide_index=True)
+    rows = [{"When": _fmt(r["ts"]), "Who": r["actor"], "Action": r["action"],
+             "User": r["target"] or "", "Detail": r["detail"] or ""} for r in access.recent_audit()]
+    st.dataframe(rows, use_container_width=True, hide_index=True)
+    console.csv_download("Download the last 200 entries (CSV)", rows, "gpt4youth-activity-log.csv",
+                         "csv_audit")
 
 
 def render(me: str, engine, role: str = "admin") -> None:
     st.title("Admin")
     if role == "editor":
-        _assistant_tab(me, engine)
+        t_assist, t_lib, t_texts = st.tabs(["Assistant", "Library", "Site texts"])
+        with t_assist:
+            _assistant_tab(me, engine)
+        with t_lib:
+            library_tab(me, role)
+        with t_texts:
+            console.site_texts_tab(me)
         return
     if role != "admin":
         st.stop()
     pending = access.count_pending()
-    t_users, t_model, t_assist, t_usage, t_log = st.tabs(
-        [f"Users ({pending} waiting)" if pending else "Users", "Models", "Assistant", "Usage",
-         "Activity log"])
+    (t_users, t_model, t_assist, t_lib, t_texts, t_fb, t_quality, t_usage, t_log) = st.tabs(
+        [f"Users ({pending} waiting)" if pending else "Users", "Models", "Assistant", "Library",
+         "Site texts", "Feedback", "Quality", "Usage", "Activity log"])
     with t_users:
         _users_tab(me)
     with t_model:
         _models_tab(me, engine)
     with t_assist:
         _assistant_tab(me, engine)
+    with t_lib:
+        library_tab(me, role)
+    with t_texts:
+        console.site_texts_tab(me)
+    with t_fb:
+        console.feedback_tab()
+    with t_quality:
+        console.quality_tab(me, engine, current_llm)
     with t_usage:
         _usage_tab()
     with t_log:

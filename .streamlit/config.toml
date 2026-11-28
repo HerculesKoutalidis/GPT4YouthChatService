@@ -1,0 +1,56 @@
+# GPT4Youth look and feel, taken from the project's identity (gpt4youth.eu):
+# logo navy #183972, robot blue #4899C3, "YOUTH" green #86C100, "4" yellow #F2B705,
+# Orbitron for the welcome title, as on the project website, embedded by
+# src/ui/theme.py (no calls to Google from users' browsers). Text uses Inter
+# where installed, else the system's own sans-serif font.
+#
+# Light and dark: the app follows each user's device setting, and users can
+# switch in the menu (top right, Settings). Colours for each mode are below;
+# src/ui/theme.py adapts its own touches to the mode in use.
+[theme]
+showWidgetBorder = true
+baseRadius = "0.75rem"
+buttonRadius = "0.75rem"
+showSidebarBorder = true
+font = "Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif"
+headingFont = "Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif"
+chartCategoricalColors = ["#4899C3", "#86C100", "#F2B705", "#183972", "#2EDAF1"]
+
+[theme.light]
+primaryColor = "#183972"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F1F6FA"
+textColor = "#14213D"
+linkColor = "#1F6FA3"
+borderColor = "#DCE5EE"
+blueColor = "#4899C3"
+greenColor = "#6E9E00"
+yellowColor = "#F2B705"
+
+[theme.light.sidebar]
+backgroundColor = "#F4F8FB"
+secondaryBackgroundColor = "#FFFFFF"
+
+# Dark: near-black navy as the background, robot blue for actions.
+[theme.dark]
+primaryColor = "#2F7FB3"
+backgroundColor = "#060B14"
+secondaryBackgroundColor = "#0F1828"
+textColor = "#E4EBF5"
+linkColor = "#7CC0E6"
+borderColor = "#1E2B40"
+blueColor = "#6FB6DE"
+greenColor = "#9BD12E"
+yellowColor = "#F2B705"
+
+[theme.dark.sidebar]
+backgroundColor = "#09111E"
+secondaryBackgroundColor = "#0F1828"
+
+[client]
+# No "Deploy" button or developer menu for users.
+toolbarMode = "viewer"
+showErrorDetails = "none"
+
+[browser]
+gatherUsageStats = false

@@ -27,6 +27,7 @@ import os
 import time
 
 from chat_store import _connect
+import timefmt
 
 STATUSES = ("pending", "approved", "revoked")
 ROLES = ("user", "editor", "admin")  # editor: assistant settings only
@@ -244,10 +245,11 @@ def usage_overview(days: int = 30) -> dict:
         users = {r["status"]: r["n"] for r in conn.execute(
             "SELECT status, COUNT(*) AS n FROM users GROUP BY status")}
         per_day = [dict(r) for r in conn.execute(
-            "SELECT date(m.created_at, 'unixepoch') AS day, COUNT(*) AS questions, "
+            "SELECT date(m.created_at + ?, 'unixepoch') AS day, COUNT(*) AS questions, "
             "COUNT(DISTINCT c.user_id) AS active_users "
             "FROM messages m JOIN conversations c ON m.conversation_id = c.id "
-            "WHERE m.role = 'user' AND m.created_at >= ? GROUP BY day ORDER BY day", (since,))]
+            "WHERE m.role = 'user' AND m.created_at >= ? GROUP BY day ORDER BY day",
+            (timefmt.offset_seconds(), since))]
         per_model = [dict(r) for r in conn.execute(
             "SELECT provider, model, COUNT(*) AS answers, SUM(ok = 0) AS errors, "
             "SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, "
@@ -263,6 +265,16 @@ def usage_overview(days: int = 30) -> dict:
             "(SELECT COUNT(*) FROM messages WHERE role='user') AS questions").fetchone())
     return {"users": users, "per_day": per_day, "per_model": per_model,
             "top_users": top_users, "totals": totals}
+
+
+def usage_rows(days: int = 30) -> list[dict]:
+    """Every recorded answer in the period, newest first (for the CSV export)."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT ts, user_id, conversation_id, provider, model, input_tokens, output_tokens, "
+            "latency_ms, ok FROM usage_log WHERE ts >= ? ORDER BY ts DESC",
+            (_now() - days * 86400,)).fetchall()
+    return [dict(r) for r in rows]
 
 
 def audit(actor: str, action: str, target: str | None = None, detail: str = "") -> None:

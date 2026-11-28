@@ -1,3 +1,4 @@
+import html
 import os
 import streamlit as st
 from PIL import Image
@@ -12,15 +13,21 @@ import access_store as access
 import connection_store as cs
 import profile_store as ps
 import admin_pages
+import library_store
+import content_store as content
+import quality_store
+import theme
 
 # --- Page Config (MUST BE FIRST) ---
-st.set_page_config(page_title="GPT4Youth Assistant", layout="wide")
+# Texts users see (welcome, starters, notice...) come from Admin > Site texts.
+texts = content.site_texts()
+st.set_page_config(page_title=texts["page_title"], page_icon=theme.FAVICON, layout="wide",
+                   initial_sidebar_state="auto")
+theme.apply()
 
 # --- Configuration & Assets ---
-UI_DIR = os.path.dirname(os.path.abspath(__file__))
-USER_AVATAR = os.path.join(UI_DIR, "images", "user_image.jpg")
-ASSISTANT_AVATAR = os.path.join(UI_DIR, "images", "business_woman.png")
-LEARNING_IMG_PATH = os.path.join(UI_DIR, "images", "digitaleducation.png")
+USER_AVATAR = theme.USER_AVATAR
+ASSISTANT_AVATAR = theme.ASSISTANT_AVATAR
 
 TITLE_DISPLAY_LEN = 28  # sidebar shows first ~20 chars + "…"
 
@@ -38,6 +45,10 @@ def init_store():
     access.init_access()
     cs.init_connections(config["llm"]["model_name"])
     ps.init_profiles(engine.default_profile)
+    library_store.init_library()
+    library_store.start_worker()  # one indexing job at a time, in the background
+    content.init_content()
+    quality_store.init_quality()
     return True
 
 
@@ -117,8 +128,9 @@ def load_chat(conv_id: str):
 
 
 # --- Core UI Logic ------------------------------------------------------------
-def process_query(prompt):
-    """Stream the engine's reply, append deterministic citations, persist it."""
+def process_query(prompt) -> bool:
+    """Stream the engine's reply, append deterministic citations, persist it.
+    Returns True when an answer was given."""
     with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
         message_placeholder = st.empty()
         full_response = ""
@@ -147,11 +159,48 @@ def process_query(prompt):
             # persist the assistant turn (conversation was created on the user turn)
             if st.session_state.conversation_id:
                 store.append_message(st.session_state.conversation_id, "assistant", full_response, user_id)
+            return True
         except Exception as e:
             if stream is not None:
                 access.log_usage(user_id, st.session_state.conversation_id, stream.meta, ok=False)
             print(f"Engine error: {type(e).__name__}: {e}")
             st.error("Sorry, the assistant could not answer just now. Please try again in a moment.")
+            return False
+
+
+# --- Ratings on answers ---------------------------------------------------------
+SHARED_NOTE = ("Your rating, with this question and answer, is shared with the GPT4Youth team "
+               "to improve the assistant.")
+
+
+def _on_rate(conv_id: str, seq: int, key: str) -> None:
+    value = st.session_state.get(key)
+    content.rate(conv_id, seq, user_id, value)
+    if value is not None:
+        st.toast("Thanks for the rating. " + SHARED_NOTE, icon=":material/thumb_up:")
+
+
+def rating_widget(conv_id: str, seq: int, saved: dict | None) -> None:
+    """Thumbs up or down under an answer, plus an optional comment."""
+    key = f"fb_{conv_id}_{seq}"
+    c1, c2 = st.columns([1, 5], vertical_alignment="center")
+    with c1:
+        st.feedback("thumbs", key=key, default=saved["rating"] if saved else None,
+                    on_change=_on_rate, args=(conv_id, seq, key))
+    rating = st.session_state.get(key, saved["rating"] if saved else None)
+    if rating is None:
+        return
+    has_comment = bool(saved and saved.get("comment"))
+    with c2.popover("Edit comment" if has_comment else "Add a comment", type="tertiary",
+                    icon=":material/chat_bubble:"):
+        with st.form(f"fbc_{key}", border=False):
+            text = st.text_area("What was good?" if rating == 1 else "What could be better?",
+                                value=saved["comment"] if saved else "", max_chars=1000)
+            st.caption(SHARED_NOTE)
+            if st.form_submit_button("Send"):
+                content.rate(conv_id, seq, user_id, rating, comment=text)
+                st.toast("Thanks, your comment was sent.", icon=":material/check:")
+                st.rerun()
 
 
 # --- Session State (init) -----------------------------------------------------
@@ -167,7 +216,7 @@ if "dev_user_field" not in st.session_state:
     st.session_state.dev_user_field = "dev_user"
 
 def logout_button(key: str = "logout") -> None:
-    if st.button("⏻ Log out", use_container_width=True, key=key):
+    if st.button("Log out", icon=":material/logout:", use_container_width=True, key=key):
         # 1. Clear oauth2-proxy session, then
         # 2. Redirect to Keycloak logout so the IdP session is also terminated.
         #    post_logout_redirect_uri brings the user back to the app (→ fresh login).
@@ -191,21 +240,23 @@ user_id = get_current_user()
 # Sign-up is open in Keycloak; using the assistant needs an admin's approval.
 me = access.ensure_user(user_id)
 if me["status"] != "approved":
-    st.markdown("<div style='text-align:center'><h1>GPT4Youth Chat</h1></div>", unsafe_allow_html=True)
     if me["status"] == "pending":
-        st.info(
-            f"Thanks for signing up, **{user_id}**. An administrator needs to approve your "
-            "account before you can use the assistant. Please check back later."
-        )
+        theme.access_card(
+            "Your account is waiting for approval",
+            f"Thanks for signing up. An administrator needs to approve <b>{html.escape(user_id)}</b> "
+            "before you can use the assistant. Please check back later.")
     else:
-        st.warning("Your access to the assistant has been removed. Contact the GPT4Youth team "
-                   "if you think this is a mistake.")
+        theme.access_card(
+            "Access removed",
+            "Your access to the assistant has been removed. Contact the GPT4Youth team "
+            "if you think this is a mistake.")
     with st.sidebar:
         st.caption(f"Logged in as: **{user_id}**")
         logout_button()
+        theme.sidebar_emblem()
     st.stop()
 
-is_admin = me["role"] in ("admin", "editor")  # editors see the Assistant tab only
+is_admin = me["role"] in ("admin", "editor")  # editors see the Assistant and Library tabs
 
 # --- SIDEBAR: conversations ---------------------------------------------------
 with st.sidebar:
@@ -220,43 +271,45 @@ with st.sidebar:
 
 if view == "Admin":
     with st.sidebar:
-        st.caption(f"Logged in as: **{user_id}** ({me['role']})")
+        with st.container(key="sidebar_user"):
+            st.caption(f"Signed in as {user_id} ({me['role']})")
         logout_button()
+        theme.sidebar_emblem()
     admin_pages.render(user_id, engine, me["role"])
     st.stop()
 
 with st.sidebar:
-    st.markdown("## Conversations")
-
-    if st.button("➕  New chat", use_container_width=True, type="primary"):
+    if st.button("New chat", icon=":material/edit_square:", use_container_width=True, type="primary"):
         start_new_chat()
         st.rerun()
 
-    st.divider()
+    st.markdown("**Recent conversations**")
 
     conversations = store.list_conversations(user_id)
     if not conversations:
-        st.caption("No saved conversations yet.")
+        st.caption("Your conversations will appear here.")
 
+    convlist = st.container(key="convlist")
     for conv in conversations:
         cid = conv["id"]
         is_active = cid == st.session_state.conversation_id
         full_title = conv["title"] or "Untitled"
 
-        col_open, col_menu = st.columns([6, 1])
+        col_open, col_menu = convlist.columns([5, 1], vertical_alignment="center", gap="small")
 
         # Open / load this conversation. Full title on hover; truncated label.
         if col_open.button(
-            ("🟢 " if is_active else "") + _short(full_title),
+            _short(full_title),
             key=f"open_{cid}",
             use_container_width=True,
             help=full_title,
+            type="secondary" if is_active else "tertiary",
         ):
             load_chat(cid)
             st.rerun()
 
         # "⋮" menu: Rename / Delete (extensible later).
-        with col_menu.popover("⋮", use_container_width=True):
+        with col_menu.popover("", icon=":material/more_vert:", use_container_width=True):
             new_name = st.text_input(
                 "Rename chat",
                 value=full_title,
@@ -264,10 +317,10 @@ with st.sidebar:
                 max_chars=80,
             )
             c1, c2 = st.columns(2)
-            if c1.button("💾 Save", key=f"rename_btn_{cid}", use_container_width=True):
+            if c1.button("Save", icon=":material/check:", key=f"rename_btn_{cid}", use_container_width=True):
                 store.rename_conversation(cid, new_name, user_id)
                 st.rerun()
-            if c2.button("🗑 Delete", key=f"del_{cid}", use_container_width=True):
+            if c2.button("Delete", icon=":material/delete:", key=f"del_{cid}", use_container_width=True):
                 store.delete_conversation(cid, user_id)
                 if is_active:
                     start_new_chat()
@@ -275,23 +328,34 @@ with st.sidebar:
 
     # --- User info & Logout ---
     st.divider()
-    st.caption(f"Logged in as: **{user_id}**")
+    with st.container(key="sidebar_user"):
+        st.caption(f"Signed in as {user_id}")
     logout_button()
+    theme.sidebar_emblem()
 
 
-# --- CUSTOM HEADER (centered image, aligned with the title) ---
-try:
-    col_empty_left, col_center, col_empty_right = st.columns([1, 4, 1])
-    with col_center:
-        st.markdown(
-            "<div style='text-align:center; margin-bottom:20px;'><h1>GPT4Youth Chat</h1></div>",
-            unsafe_allow_html=True,
-        )
-        _l, _mid, _r = st.columns([1, 2, 1])
-        with _mid:
-            st.image(LEARNING_IMG_PATH, use_container_width=True)
-except FileNotFoundError:
-    st.title("🇪🇺 EU Education & Job Market Bot")
+def submit_prompt(prompt: str) -> None:
+    """Store a new user message and rerun so it is answered."""
+    st.session_state.editing_last = False
+    # Create the conversation lazily on the FIRST user message (empty chats
+    # never hit the DB). Provisional title = first message; upgraded to an
+    # LLM title after the first answer (see needs_title below).
+    if st.session_state.conversation_id is None:
+        st.session_state.conversation_id = store.create_conversation(user_id, title=prompt)
+        st.session_state.needs_title = True
+    store.append_message(st.session_state.conversation_id, "user", prompt, user_id)
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    st.rerun()
+
+
+# --- Notice banner (Admin > Site texts) ------------------------------------------
+theme.notice(texts)
+
+# --- Welcome screen (empty conversation) --------------------------------------
+if not any(m["role"] != "system" for m in st.session_state.messages):
+    starter = theme.welcome(theme.first_name(user_id), texts)
+    if starter:
+        submit_prompt(starter)
 
 
 # --- UI Layout: Chat History --------------------------------------------------
@@ -303,6 +367,8 @@ for i in range(len(st.session_state.messages) - 1, -1, -1):
         break
 
 # 2. Display chat history
+conv_id = st.session_state.conversation_id
+ratings = content.ratings_for(conv_id, user_id) if conv_id else {}
 for i, message in enumerate(st.session_state.messages):
     if message["role"] == "system":
         continue
@@ -323,6 +389,7 @@ for i, message in enumerate(st.session_state.messages):
                     # regenerated assistant turn is persisted by process_query.
                     if st.session_state.conversation_id:
                         store.truncate_from(st.session_state.conversation_id, i - 1, user_id)
+                        content.clear_from(st.session_state.conversation_id, i - 1, user_id)
                         store.append_message(
                             st.session_state.conversation_id, "user", edited_text, user_id
                         )
@@ -334,9 +401,12 @@ for i, message in enumerate(st.session_state.messages):
         else:
             st.markdown(message["content"])
             if i == last_user_idx and not st.session_state.editing_last:
-                if st.button("Change", key=f"btn_edit_{i}"):
+                if st.button("Edit", icon=":material/edit:", type="tertiary", key=f"btn_edit_{i}"):
                     st.session_state.editing_last = True
                     st.rerun()
+            # Stored answers can be rated (seq = i - 1: the system prompt is not stored).
+            if message["role"] == "assistant" and conv_id:
+                rating_widget(conv_id, i - 1, ratings.get(i - 1))
 
 # --- Trigger Processing of last user's message --------------------------------
 if (
@@ -344,7 +414,7 @@ if (
     and st.session_state.messages[-1]["role"] == "user"
     and not st.session_state.editing_last
 ):
-    process_query(st.session_state.messages[-1]["content"])
+    answered = process_query(st.session_state.messages[-1]["content"])
 
     # Auto-title a brand-new conversation from its first user message, AFTER the
     # first answer (so the title call never delays the reply). Falls back to the
@@ -356,16 +426,13 @@ if (
         store.rename_conversation(st.session_state.conversation_id, make_title(first_user), user_id)
         st.session_state.needs_title = False
         st.rerun()
+    # Redraw once so the new answer gets its rating buttons. Never after a
+    # failure: the question would be asked again in a loop.
+    if answered and st.session_state.conversation_id:
+        st.rerun()
 
 # --- User Input Field ---------------------------------------------------------
-if prompt := st.chat_input("Ask anything about young people matters in the EU..."):
-    st.session_state.editing_last = False
-    # Create the conversation lazily on the FIRST user message (empty chats
-    # never hit the DB). Provisional title = first message; upgraded to an
-    # LLM title after the first answer (see needs_title above).
-    if st.session_state.conversation_id is None:
-        st.session_state.conversation_id = store.create_conversation(user_id, title=prompt)
-        st.session_state.needs_title = True
-    store.append_message(st.session_state.conversation_id, "user", prompt, user_id)
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    st.rerun()
+if prompt := st.chat_input(texts["input_placeholder"] or None):
+    submit_prompt(prompt)
+with st.container():
+    theme.footnote(texts)
