@@ -30,8 +30,6 @@ eval/results/*.jsonl
 !eval/results/*_judged.jsonl
 
 
-#Claude md
-CLAUDE.md
 
 
 #Metadata
@@ -49,3 +47,6 @@ __pycache__/
 
 
 *.pyc
+
+# Claude Code: local, deployment-specific notes (never commit)
+CLAUDE.local.md
