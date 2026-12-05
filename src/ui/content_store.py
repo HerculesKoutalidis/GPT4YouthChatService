@@ -45,6 +45,127 @@ DEFAULT_TEXTS = {
 NOTICE_LEVELS = {"info": "Information (blue)", "warning": "Warning (yellow)", "success": "Good news (green)"}
 MAX_STARTERS = 4
 
+# Help and privacy pages (Markdown). {contact} is replaced by the contact line
+# below; {model_note} on the privacy page by a sentence about the model in use,
+# so the page stays true when an admin switches to an external provider.
+DEFAULT_HELP = """\
+### What the assistant does
+GPT4Youth helps youth workers, trainers and educators plan non-formal learning: activities, \
+workshops, energisers, debriefs, and questions about Erasmus+ and the European Solidarity Corps. \
+It answers from a library of youth-work manuals and the current EU programme guides, and lists \
+the sources it used under each answer.
+
+### Asking good questions
+- Say who the activity is for: age, group size, countries or languages, and how long you have.
+- Name the goal, for example "an energiser for a mixed group that does not share a language".
+- For programme rules, name the action: "Youth Exchanges", "Small-scale Partnerships", \
+"Solidarity Projects".
+- Follow up in the same chat ("shorter", "for 12 year olds", "another one"): the assistant \
+remembers the conversation.
+- Write in your own language. The assistant answers in the language you write in.
+
+### Reading the answers
+- Each answer lists its sources with page numbers. Check figures, deadlines and eligibility \
+rules there before you rely on them: the assistant can make mistakes.
+- If the guides do not say something, the assistant should tell you so rather than guess.
+- Answers take a few seconds, because the assistant checks its reasoning before it replies.
+
+### Your conversations
+- **New chat** starts a fresh conversation. Past ones are listed in the sidebar.
+- Use the ⋮ menu next to a conversation to rename or delete it.
+- **Edit** under your last question lets you change it and get a new answer.
+- 👍 / 👎 under an answer tells the team what works. You can add a comment. Ratings are \
+shared with the GPT4Youth team.
+
+### Light or dark
+The app follows your device. To change it, open the menu at the top right, then \
+Settings, then Choose app theme.
+
+### Questions or problems
+Write to {contact}
+"""
+
+DEFAULT_PRIVACY = """\
+This notice explains what the GPT4Youth Assistant stores about you, why, and for how long. \
+The assistant is part of the Erasmus+ project GPT4YOUTH (2024-1-ES02-KA220-YOU-000254878), \
+co-funded by the European Union. EPU-NTUA, National Technical University of Athens, hosts it \
+on NTUA servers in Greece and is the controller of your data. EPU-NTUA has committed to keep \
+the service running for at least five years.
+
+**Data protection officer:** {contact}
+
+### What we store
+- **Your account:** the e-mail address you sign in with, when you signed up and last visited, \
+and whether your access is approved.
+- **Your conversations:** your questions, the answers, and the chat titles, so you can \
+return to them.
+- **Ratings:** if you rate an answer, the rating, your comment, and a copy of that question \
+and answer.
+- **Usage records:** for each answer, the time, the model used, its length in tokens and how \
+long it took. These records do not contain your text.
+
+### Why
+To give you access to the assistant, keep your conversations, run and secure the service, \
+and improve the assistant's answers within the project. We do not use your data for \
+advertising, do not sell it, and do not build profiles of you.
+
+### Legal basis
+- **Your account and conversations:** needed to provide the service you sign up for \
+(GDPR Article 6(1)(b)).
+- **Ratings and comments:** given only if you choose to rate an answer, so on the basis of your \
+consent (Article 6(1)(a)). You can remove a rating at any time.
+- **Usage records and security logs:** our legitimate interest in running a secure, reliable \
+service and evaluating it within the project (Article 6(1)(f)).
+
+### Who can see it
+- Project administrators see account details, the number of questions per user, usage \
+records, and ratings with their comments. The app does not show them your conversations.
+- The technical team can reach the database on the server when needed to keep the service \
+running.
+- {model_note}
+- Sign-in runs through the NTUA Keycloak service. If you choose "Sign in with Google", \
+Google's own privacy terms apply to that step.
+
+### How long we keep it
+- Conversations stay until you delete them, or until you ask us to delete your account.
+- Ratings and usage records are kept while the service runs, to evaluate and improve the \
+assistant, and deleted when it closes.
+- Deleting a conversation removes it from the live database at once. Copies in server \
+backups are overwritten as backups rotate.
+
+### Cookies
+Only the cookies needed to keep you signed in. No analytics or advertising cookies.
+
+### Your rights
+You can ask for a copy of your data, for corrections, or for your account and data to be \
+deleted. You can also object to how we use it. Write to the data protection officer named \
+above. You can also complain to the Hellenic Data Protection Authority (www.dpa.gr).
+
+_The European Union's funding does not mean it endorses this service or is responsible for \
+how the data is handled._
+"""
+DEFAULT_CONTACT = "Dr Christos Ntanos, EPU-NTUA, cntanos@epu.ntua.gr."
+DEFAULT_TEXTS.update({"help_page": DEFAULT_HELP, "privacy_page": DEFAULT_PRIVACY,
+                      "contact": DEFAULT_CONTACT})
+
+
+def model_note(llm: dict) -> str:
+    """One sentence on where answers are produced, from the model in use."""
+    if (llm or {}).get("type", "local") == "local":
+        return ("Answers are produced by a language model running on the project's own server at "
+                "NTUA. Your questions are not sent to any outside AI company.")
+    name = llm.get("conn_name") or llm.get("type")
+    return (f"Answers are currently produced by an outside AI service ({name}). The current conversation and "
+            f"the passages found in the library are sent to it to write the answer; it does not "
+            f"receive your e-mail address.")
+
+
+def page_markdown(kind: str, texts: dict, llm: dict | None = None) -> str:
+    """The Help ('help') or privacy ('privacy') page, ready to show."""
+    body = texts.get(f"{kind}_page") or DEFAULT_TEXTS[f"{kind}_page"]
+    contact = (texts.get("contact") or DEFAULT_CONTACT).strip()
+    return body.replace("{contact}", contact).replace("{model_note}", model_note(llm or {}))
+
 
 def site_texts() -> dict:
     try:
@@ -59,7 +180,9 @@ def site_texts() -> dict:
 
 
 def save_site_texts(texts: dict, actor: str) -> None:
-    clean = {k: texts.get(k, DEFAULT_TEXTS[k]) for k in DEFAULT_TEXTS}
+    """Save the texts given; any text not given keeps its current value."""
+    current = site_texts()
+    clean = {k: texts.get(k, current.get(k, DEFAULT_TEXTS[k])) for k in DEFAULT_TEXTS}
     access.set_setting(TEXTS_KEY, clean, actor)
 
 

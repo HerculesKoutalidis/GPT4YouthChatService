@@ -4,6 +4,7 @@ from qdrant_client.models import Prefetch, FusionQuery, Fusion, SparseVector
 
 from .tei_client import embed as tei_embed, rerank as tei_rerank
 from . import llm_providers
+from .citation_guard import GuardedStream
 from .llm_providers import VLLM_API_BASE  # noqa: F401  (kept for older imports)
 
 
@@ -105,6 +106,58 @@ DEFAULT_TITLE_INSTRUCTIONS = (
 )
 
 
+def _section_only(section_path: str, title: str) -> str:
+    """'Guide > Part B > Youth Exchanges' -> 'Part B > Youth Exchanges' ('' if none)."""
+    sp = (section_path or "").strip()
+    if title and sp.startswith(title):
+        sp = sp[len(title):].lstrip(" >")
+    return sp
+
+
+def _with_section(pl: dict) -> str:
+    """Child text with its document and section in front, for the reranker."""
+    title = pl.get("title", "") or ""
+    section = _section_only(pl.get("section_path", ""), title)
+    head = title + (f" > {section}" if section else "")
+    return f"{head}\n\n{pl.get('text', '')}" if head else pl.get("text", "")
+
+
+LANG_NAMES = {"en": "English", "el": "Greek", "es": "Spanish", "mk": "Macedonian", "de": "German",
+              "fr": "French", "it": "Italian", "pt": "Portuguese", "bg": "Bulgarian", "sr": "Serbian",
+              "hr": "Croatian", "sl": "Slovenian", "ro": "Romanian", "pl": "Polish", "nl": "Dutch",
+              "tr": "Turkish", "uk": "Ukrainian", "ru": "Russian", "sq": "Albanian", "ca": "Catalan"}
+
+
+def _detect_language(text: str) -> str:
+    """Language name of a user message, or '' when it is too short or unclear."""
+    if sum(ch.isalpha() for ch in text or "") < 15:
+        return ""
+    try:
+        from langdetect import DetectorFactory, detect_langs
+        DetectorFactory.seed = 0  # same answer every time
+        best = detect_langs(text)[0]
+    except Exception:
+        return ""
+    return LANG_NAMES.get(best.lang, "") if best.prob >= 0.9 else ""
+
+
+def language_note(messages: list, prompt: str) -> str:
+    """One closing line that names the language to answer in. Qwen3 tends to
+    drift into English when the sources are English, so the prompt says it
+    explicitly. Short turns ("yes") take the language of the last clear one."""
+    lang = _detect_language(prompt)
+    if not lang:
+        for m in reversed(messages[:-1]):
+            if m.get("role") == "user":
+                lang = _detect_language(m.get("content", ""))
+                if lang:
+                    break
+    if not lang:
+        return ""
+    return (f"The user wrote in {lang}. Write your whole answer in {lang}, unless they asked "
+            f"for another language; keep document titles as they are.")
+
+
 def default_profile(cfg: dict) -> dict:
     rag = cfg["rag"]
     return {
@@ -122,6 +175,7 @@ def default_profile(cfg: dict) -> dict:
         "max_parents_per_doc": int(rag.get("max_parents_per_doc", 2)),
         "use_query_rewrite": bool(rag.get("use_query_rewrite", True)),
         "rewrite_max_tokens": int(rag.get("rewrite_max_tokens", 80)),
+        "guard_page_refs": bool(rag.get("guard_page_refs", True)),
     }
 
 
@@ -256,7 +310,9 @@ class ChatEngine:
             # fall back to the fused order rather than losing context entirely.
             if p["use_reranker"]:
                 try:
-                    texts = [(h.payload or {}).get("text", "") for h in child_hits]
+                    # with the document and section in front, the reranker can tell a
+                    # Youth Exchange deadline from a Capacity Building one
+                    texts = [_with_section(h.payload or {}) for h in child_hits]
                     ranked = tei_rerank(query, texts)  # [{"index","score"}...] best-first
                     child_hits = [child_hits[r["index"]] for r in ranked]
                 except Exception as e:
@@ -298,7 +354,9 @@ class ChatEngine:
                 pl = rec.payload or {}
                 title = pl.get("title", "") or pl.get("file_name", "")
                 pages = _format_pages(pl.get("page_start"), pl.get("page_end"))
-                label = f"[{i}] {title}" + (f", {pages}" if pages else "")
+                section = _section_only(pl.get("section_path", ""), title)
+                label = f"[{i}] {title}" + (f", section: {section}" if section else "")
+                label += f", {pages}" if pages else ""
                 blocks.append(f"{label}\n{pl.get('text','').strip()}")
                 sources.append({
                     "n": i,
@@ -450,6 +508,9 @@ class ChatEngine:
             .replace("{material}", context_data if context_data else "(nothing retrieved)")
             .replace("{question}", prompt)
         )
+        note = language_note(messages, prompt)
+        if note:
+            enhanced_prompt = enhanced_prompt.rstrip() + "\n\n" + note
 
         max_history = p["max_history"]
         # The system message always comes from this request's profile, so a
@@ -464,4 +525,7 @@ class ChatEngine:
         )
 
         stream = llm_providers.stream_chat(self._llm(llm), api_messages)
+        if p.get("guard_page_refs", True):
+            # drop page numbers no retrieved section covers (src/engine/citation_guard.py)
+            stream = GuardedStream(stream, sources)
         return stream, sources

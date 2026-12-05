@@ -60,6 +60,9 @@ SWITCH_FIELDS = {
     "use_sparse": ("Keyword search alongside meaning search (hybrid)", ""),
     "use_reranker": ("Rerank candidates with the reranker model", ""),
     "use_query_rewrite": ("Rewrite follow-up questions before searching", ""),
+    "guard_page_refs": ("Remove page numbers the sources do not cover",
+                        "Deletes page references in an answer, such as \"p.156\", that fall outside the "
+                        "pages of the sections the model was given. The sources list is not affected."),
 }
 FIELDS = list(TEXT_FIELDS) + list(NUMBER_FIELDS) + list(SWITCH_FIELDS)
 

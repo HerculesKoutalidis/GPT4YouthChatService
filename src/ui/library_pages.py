@@ -44,9 +44,10 @@ def _flash(kind: str, msg: str) -> None:
 
 
 def _show_flash() -> None:
+    box = st.container()  # always there, so the page below keeps its place
     f = st.session_state.pop("lib_flash", None)
     if f:
-        getattr(st, f[0])(f[1])
+        getattr(box, f[0])(f[1])
 
 
 # --- Jobs -----------------------------------------------------------------------
@@ -131,18 +132,27 @@ def _documents(me: str) -> None:
     if not rows:
         st.caption("No documents match." if docs else "The library is empty.")
         return
-    ev = st.dataframe(
+    table_key = f"lib_table_{show}_{ql}"
+    files = [d["file_name"] for d in rows]
+
+    def _picked() -> None:
+        # Runs only when the user clicks a row. The table forgets its selection
+        # whenever a status in it changes, so the open document is kept here.
+        sel = st.session_state[table_key].selection.rows
+        st.session_state["lib_open"] = files[sel[0]] if sel and sel[0] < len(files) else None
+
+    st.dataframe(
         [{"Status": _status(d["status"]), "Title": d["title"] or d["file_name"],
           "Language": (d["language"] or "").upper(), "Type": (d["doc_type"] or "").capitalize(),
           "Passages": d["chunks"] or 0, "Indexed": _fmt(d["indexed_at"]),
           "Added by": d["added_by"] or ""} for d in rows],
-        width="stretch", hide_index=True, on_select="rerun", selection_mode="single-row",
-        key=f"lib_table_{show}_{ql}",
+        width="stretch", hide_index=True, on_select=_picked, selection_mode="single-row",
+        key=table_key,
         column_config={"Passages": st.column_config.NumberColumn(format="%d")})
     st.caption(f"{len(rows)} documents. Select a row to see and edit its details.")
-    sel = ev.selection.rows if ev and ev.selection else []
-    if sel:
-        _doc_details(me, rows[sel[0]])
+    doc = next((d for d in rows if d["file_name"] == st.session_state.get("lib_open")), None)
+    if doc:
+        _doc_details(me, doc)
 
 
 def _doc_details(me: str, d: dict) -> None:
@@ -191,10 +201,16 @@ def _doc_details(me: str, d: dict) -> None:
             _flash("success", f"{fn} is queued for indexing.")
             st.rerun()
         if os.path.isfile(path):
-            with open(path, "rb") as f:
-                c2.download_button("Download PDF", f.read(), file_name=fn, mime="application/pdf",
-                                   icon=":material/download:", key=f"lib_dl_{fn}",
-                                   width="stretch")
+            # The PDF is read only after a first click, not on every click on the page.
+            ready = f"lib_dl_ready_{fn}"
+            if not st.session_state.get(ready):
+                c2.button("Download PDF", icon=":material/download:", key=f"lib_dlp_{fn}", width="stretch",
+                          on_click=lambda: st.session_state.__setitem__(ready, True))
+            else:
+                with open(path, "rb") as f:
+                    c2.download_button("Save the PDF", f.read(), file_name=fn, mime="application/pdf",
+                                       icon=":material/save:", key=f"lib_dl_{fn}", type="primary",
+                                       width="stretch", on_click=lambda: st.session_state.pop(ready, None))
         with c3.popover("Remove", icon=":material/delete:", width="stretch", disabled=busy):
             st.write("The assistant stops using this document. The PDF is kept and can be put back.")
             if st.button("Remove from search", type="primary", key=f"lib_rm_{fn}"):

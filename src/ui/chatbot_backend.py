@@ -1,5 +1,6 @@
 import html
 import os
+import urllib.parse
 import streamlit as st
 from PIL import Image
 from src.engine.rag_engine import ChatEngine
@@ -16,6 +17,7 @@ import admin_pages
 import library_store
 import content_store as content
 import quality_store
+import retention
 import theme
 
 # --- Page Config (MUST BE FIRST) ---
@@ -49,6 +51,7 @@ def init_store():
     library_store.start_worker()  # one indexing job at a time, in the background
     content.init_content()
     quality_store.init_quality()
+    retention.start_worker()  # daily clean-up, only if GPT4YOUTH_RETENTION=on
     return True
 
 
@@ -215,19 +218,47 @@ if "needs_title" not in st.session_state:
 if "dev_user_field" not in st.session_state:
     st.session_state.dev_user_field = "dev_user"
 
+@st.dialog("Help", width="large")
+def help_dialog() -> None:
+    st.markdown(content.page_markdown("help", texts))
+
+
+@st.dialog("Privacy notice", width="large")
+def privacy_dialog() -> None:
+    try:
+        llm = admin_pages.current_llm(engine)
+    except Exception:  # the page must open even if the model settings cannot be read
+        llm = {}
+    st.markdown(content.page_markdown("privacy", texts, llm))
+
+
+def info_links(key: str = "info") -> None:
+    """Help and privacy notice, in the sidebar of every screen."""
+    with st.container(key=f"sidebar_links_{key}"):
+        c1, c2 = st.columns(2, gap="small")
+        if c1.button("Help", icon=":material/help:", type="tertiary", key=f"help_{key}",
+                     width="stretch"):
+            help_dialog()
+        if c2.button("Privacy", icon=":material/privacy_tip:", type="tertiary", key=f"privacy_{key}",
+                     width="stretch"):
+            privacy_dialog()
+
+
 def logout_button(key: str = "logout") -> None:
-    if st.button("Log out", icon=":material/logout:", use_container_width=True, key=key):
+    if st.button("Log out", icon=":material/logout:", width="stretch", key=key):
         # 1. Clear oauth2-proxy session, then
         # 2. Redirect to Keycloak logout so the IdP session is also terminated.
         #    post_logout_redirect_uri brings the user back to the app (→ fresh login).
+        #    Keycloak's pages for this realm are served on our own address
+        #    (realm Frontend URL), so the logout path is relative to the site.
         _KC_LOGOUT = (
-            "https://keycloak.toolbox.epu.ntua.gr/realms/GPT4YOUTH1"
-            "/protocol/openid-connect/logout"
+            "/realms/GPT4YOUTH/protocol/openid-connect/logout"
             "?client_id=chatbot_service"
-            "&post_logout_redirect_uri=https://gpt4youth.gpu.epu.ntua.gr"
+            "&post_logout_redirect_uri=https%3A%2F%2Fgpt4youth.gpu.epu.ntua.gr%2F"
         )
-        # oauth2-proxy's /oauth2/sign_out accepts ?rd= to redirect after clearing its cookie
-        _LOGOUT_URL = f"/oauth2/sign_out?rd={_KC_LOGOUT}"
+        # oauth2-proxy's /oauth2/sign_out accepts ?rd= to redirect after clearing its
+        # cookie; rd is encoded so its own "&" does not end the parameter.
+        _LOGOUT_URL = "/oauth2/sign_out?rd=" + urllib.parse.quote(_KC_LOGOUT, safe="")
         st.markdown(
             f'<meta http-equiv="refresh" content="0;url={_LOGOUT_URL}">',
             unsafe_allow_html=True,
@@ -244,7 +275,16 @@ if me["status"] != "approved":
         theme.access_card(
             "Your account is waiting for approval",
             f"Thanks for signing up. An administrator needs to approve <b>{html.escape(user_id)}</b> "
-            "before you can use the assistant. Please check back later.")
+            "before you can use the assistant. Keep this page open and it will continue by itself, "
+            "or come back later.")
+
+        @st.fragment(run_every=15)
+        def watch_approval():
+            # Draws nothing: looks up the status and reloads the app once it changes.
+            if access.ensure_user(user_id)["status"] != "pending":
+                st.rerun()
+
+        watch_approval()
     else:
         theme.access_card(
             "Access removed",
@@ -252,6 +292,7 @@ if me["status"] != "approved":
             "if you think this is a mistake.")
     with st.sidebar:
         st.caption(f"Logged in as: **{user_id}**")
+        info_links("s1")
         logout_button()
         theme.sidebar_emblem()
     st.stop()
@@ -259,27 +300,48 @@ if me["status"] != "approved":
 is_admin = me["role"] in ("admin", "editor")  # editors see the Assistant and Library tabs
 
 # --- SIDEBAR: conversations ---------------------------------------------------
+def _view_changed() -> None:
+    # A segmented control can be switched off by clicking the chosen option again;
+    # keep the last choice instead, and keep the web address in step.
+    if st.session_state.get("view") is None:
+        st.session_state["view"] = st.session_state.get("_view_last", "Chat")
+    st.session_state["_view_last"] = st.session_state["view"]
+    if st.session_state["view"] == "Admin":
+        st.query_params["admin"] = st.session_state.get("admin_page") or "users"
+    elif "admin" in st.query_params:
+        del st.query_params["admin"]
+
+
 with st.sidebar:
     view = "Chat"
     if is_admin:
-        _pending = access.count_pending()
+        _pending = access.count_pending() if me["role"] == "admin" else 0
+        if "view" not in st.session_state:  # a reload or bookmark of an admin page opens it
+            st.session_state["view"] = st.session_state["_view_last"] = (
+                "Admin" if "admin" in st.query_params else "Chat")
         view = st.segmented_control(
-            "View", ["Chat", "Admin"], default="Chat", key="view",
-            format_func=lambda v: f"Admin ({_pending})" if v == "Admin" and _pending else v,
+            # Fixed labels: a count in the label changes the widget's identity, so each
+            # approval would reset it to its default and leave the Admin page.
+            "View", ["Chat", "Admin"], key="view", on_change=_view_changed,
         ) or "Chat"
+        if _pending and view != "Admin":
+            st.caption(f"{_pending} waiting for approval")
+        if view == "Admin":
+            admin_page = admin_pages.sidebar_menu(me["role"], _pending)
         st.divider()
 
 if view == "Admin":
     with st.sidebar:
         with st.container(key="sidebar_user"):
             st.caption(f"Signed in as {user_id} ({me['role']})")
+        info_links("s2")
         logout_button()
         theme.sidebar_emblem()
-    admin_pages.render(user_id, engine, me["role"])
+    admin_pages.render(user_id, engine, me["role"], admin_page)
     st.stop()
 
 with st.sidebar:
-    if st.button("New chat", icon=":material/edit_square:", use_container_width=True, type="primary"):
+    if st.button("New chat", icon=":material/edit_square:", width="stretch", type="primary"):
         start_new_chat()
         st.rerun()
 
@@ -301,7 +363,7 @@ with st.sidebar:
         if col_open.button(
             _short(full_title),
             key=f"open_{cid}",
-            use_container_width=True,
+            width="stretch",
             help=full_title,
             type="secondary" if is_active else "tertiary",
         ):
@@ -309,7 +371,7 @@ with st.sidebar:
             st.rerun()
 
         # "⋮" menu: Rename / Delete (extensible later).
-        with col_menu.popover("", icon=":material/more_vert:", use_container_width=True):
+        with col_menu.popover("", icon=":material/more_vert:", width="stretch"):
             new_name = st.text_input(
                 "Rename chat",
                 value=full_title,
@@ -317,10 +379,10 @@ with st.sidebar:
                 max_chars=80,
             )
             c1, c2 = st.columns(2)
-            if c1.button("Save", icon=":material/check:", key=f"rename_btn_{cid}", use_container_width=True):
+            if c1.button("Save", icon=":material/check:", key=f"rename_btn_{cid}", width="stretch"):
                 store.rename_conversation(cid, new_name, user_id)
                 st.rerun()
-            if c2.button("Delete", icon=":material/delete:", key=f"del_{cid}", use_container_width=True):
+            if c2.button("Delete", icon=":material/delete:", key=f"del_{cid}", width="stretch"):
                 store.delete_conversation(cid, user_id)
                 if is_active:
                     start_new_chat()
@@ -330,6 +392,7 @@ with st.sidebar:
     st.divider()
     with st.container(key="sidebar_user"):
         st.caption(f"Signed in as {user_id}")
+    info_links("s3")
     logout_button()
     theme.sidebar_emblem()
 

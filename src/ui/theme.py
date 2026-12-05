@@ -91,6 +91,12 @@ img[data-testid="stSidebarLogo"] { height: 3.4rem; max-width: 12rem; background:
 .st-key-convlist [data-testid="stColumn"]:last-child { flex: 0 0 2.4rem; }
 .st-key-convlist [data-testid="stPopover"] button { padding: 0 0.2rem; border: none; background: transparent; }
 .st-key-convlist [data-testid="stPopover"] button > div > div:last-child { display: none; }
+/* Admin menu in the sidebar: grouped, left-aligned page buttons */
+.st-key-admin_menu { gap: 0.15rem; }
+.st-key-admin_menu [data-testid="stCaptionContainer"] { margin-top: 0.55rem; font-size: 0.74rem;
+    text-transform: uppercase; letter-spacing: 0.05em; }
+.st-key-admin_menu button { justify-content: flex-start; min-height: 2.1rem; padding: 0.2rem 0.7rem; }
+.st-key-admin_menu button p { text-align: left; }
 .st-key-sidebar_user p { font-size: 0.82rem; color: color-mix(in srgb, currentColor 72%, transparent);
                          overflow-wrap: anywhere; }
 .g4y-eu { margin-top: 1.2rem; }

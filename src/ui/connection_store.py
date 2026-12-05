@@ -308,4 +308,10 @@ def current_llm(default_llm: dict) -> dict:
         llm = resolve(d["conn_id"], d["model"], base)
         if llm:
             return llm
+    # no usable default: the local model, with its per-model settings (e.g. thinking)
+    local = next((c for c in list_connections() if c["type"] == "local"), None)
+    if local:
+        llm = resolve(local["id"], base.get("model", ""), base)
+        if llm:
+            return llm
     return base

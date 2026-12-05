@@ -9,13 +9,17 @@ ENV PYTHONPATH="${PYTHONPATH}:/app"
 # Copy requirements and install them
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-# The app talks to Claude through the current Anthropic SDK (requirements.txt
-# pins anthropic 0.71.0 for vllm, which this container does not run) and
-# encrypts stored API keys with `cryptography`.
-RUN pip install --no-cache-dir "anthropic==2.14.0" "cryptography==50.0.2"
+
 
 # Copy the rest of your app code and images
 COPY . .
+
+# Browser tab: show "GPT4Youth" and our icon from the first moment, before the
+# app sets its own page title (Streamlit's built-in page says "Streamlit").
+RUN STATIC="$(python -c 'import os, streamlit; print(os.path.join(os.path.dirname(streamlit.__file__), "static"))')" \
+ && sed -i 's|<title>Streamlit</title>|<title>GPT4Youth</title>|' "$STATIC/index.html" \
+ && python -c "import base64, sys; open(sys.argv[2], 'wb').write(base64.b64decode(open(sys.argv[1]).read()))" \
+      src/ui/brand/favicon.png.b64 "$STATIC/favicon.png"
 
 # Expose the Streamlit port
 EXPOSE 8505

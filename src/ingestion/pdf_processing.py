@@ -58,7 +58,9 @@ class Parent:
 # PDF -> pages / full text / offsets / TOC
 # ---------------------------------------------------------------------------
 def extract_pages(pdf_path):
-    """Return (pages, toc). pages = [{'page': 1-based int, 'text': str}, ...]."""
+    """Return (pages, toc). pages = [{'page': 1-based int, 'text': str}, ...].
+    toc comes from the PDF's bookmarks; a PDF without bookmarks (the Erasmus+
+    and Solidarity Corps guides, for example) gets one built from its headings."""
     import fitz  # imported here so tests that don't touch PDFs don't need it
     doc = fitz.open(pdf_path)
     pages = [{"page": i + 1, "text": page.get_text()} for i, page in enumerate(doc)]
@@ -66,8 +68,69 @@ def extract_pages(pdf_path):
         toc = [(lvl, title, pg) for lvl, title, pg in (doc.get_toc() or [])]
     except Exception:
         toc = []
+    if not toc:
+        try:
+            toc = headings_toc(doc)
+        except Exception:
+            toc = []
     doc.close()
     return pages, toc
+
+
+def _unspace_caps(text):
+    """Small capitals often come out as 'P ART B' or 'W HAT IS': join them back."""
+    import re
+    return re.sub(r"\b([A-Z]) (?=[A-Z]{2,}\b)", r"\1", text)
+
+
+def headings_toc(doc, max_levels=2, min_gain=1.5):
+    """Build a TOC from the layout: bold lines set larger than the body text.
+    The largest heading size becomes level 1, the next level 2. Returns []
+    when the document has no clear headings, so nothing changes for it."""
+    from collections import Counter
+    sizes, lines = Counter(), []
+    for pno, page in enumerate(doc, start=1):
+        for b in page.get_text("dict")["blocks"]:
+            for ln in b.get("lines", []):
+                spans = [sp for sp in ln["spans"] if sp["text"].strip()]
+                if not spans:
+                    continue
+                for sp in spans:
+                    sizes[round(sp["size"], 1)] += len(sp["text"])
+                text = " ".join(sp["text"].strip() for sp in spans)
+                size = max(round(sp["size"], 1) for sp in spans)
+                bold = all(sp["flags"] & 16 or "Bold" in sp.get("font", "") for sp in spans)
+                lines.append((pno, size, bold, text))
+    if not sizes:
+        return []
+    body = sizes.most_common(1)[0][0]
+    cand = [(i, pno, size, _unspace_caps(" ".join(text.split()))) for i, (pno, size, bold, text) in enumerate(lines)
+            if bold and size >= body + min_gain and 4 <= len(text.strip()) <= 160
+            and sum(ch.isalpha() for ch in text) >= 4]
+    if len(cand) < 3:
+        return []
+    # a heading size must recur (3+ lines on 2+ pages): one-off cover lettering is not a level
+    per_size = {}
+    for _, pno, size, _ in cand:
+        n, pages_ = per_size.get(size, (0, set()))
+        per_size[size] = (n + 1, pages_ | {pno})
+    levels = sorted((sz for sz, (n, pgs) in per_size.items() if n >= 3 and len(pgs) >= 2),
+                    reverse=True)[:max_levels]
+    if not levels:
+        return []
+    toc, prev_i = [], None
+    for i, pno, size, text in cand:
+        if size not in levels:
+            continue
+        lvl = levels.index(size) + 1
+        if toc and prev_i == i - 1 and toc[-1][0] == lvl and toc[-1][2] == pno:
+            toc[-1] = (lvl, f"{toc[-1][1]} {text}", pno)  # a heading that wraps onto the next line
+        else:
+            toc.append((lvl, text, pno))
+        prev_i = i
+    if len(toc) > 3 * doc.page_count:  # too many: the "headings" are probably decoration
+        return []
+    return toc
 
 
 def join_pages(pages):

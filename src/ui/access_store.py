@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
 from chat_store import _connect
@@ -107,6 +108,18 @@ def ensure_user(user_id: str) -> dict:
     with _connect() as conn:
         row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
         if row is None:
+            # pre-approved under a different letter case: take the sign-in spelling
+            pre = conn.execute("SELECT user_id FROM users WHERE lower(user_id) = lower(?) "
+                               "AND last_seen IS NULL", (user_id,)).fetchone()
+            if pre:
+                conn.execute("UPDATE users SET user_id = ? WHERE user_id = ?", (user_id, pre["user_id"]))
+                row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        if row is not None and row["last_seen"] is None:
+            # first sign-in of a pre-approved address
+            conn.execute("UPDATE users SET last_seen = ? WHERE user_id = ?", (ts, user_id))
+            _audit(conn, user_id, "signup", user_id, f"first login, pre-approved ({row['status']})")
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        if row is None:
             conn.execute(
                 "INSERT INTO users (user_id, status, role, created_at, last_seen, note) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -127,14 +140,21 @@ def ensure_user(user_id: str) -> dict:
 
 
 def list_users() -> list[dict]:
+    # Counts come from two grouped sub-queries, joined once, rather than two
+    # sub-queries per user, so the list stays quick as people and messages grow.
     with _connect() as conn:
         rows = conn.execute(
             """
             SELECT u.*,
-                   (SELECT COUNT(*) FROM conversations c WHERE c.user_id = u.user_id) AS conversations,
-                   (SELECT COUNT(*) FROM messages m JOIN conversations c ON m.conversation_id = c.id
-                     WHERE c.user_id = u.user_id AND m.role = 'user') AS questions
+                   COALESCE(c.n, 0) AS conversations,
+                   COALESCE(q.n, 0) AS questions
             FROM users u
+            LEFT JOIN (SELECT user_id, COUNT(*) AS n FROM conversations GROUP BY user_id) c
+                   ON c.user_id = u.user_id
+            LEFT JOIN (SELECT c.user_id, COUNT(*) AS n
+                         FROM messages m JOIN conversations c ON m.conversation_id = c.id
+                        WHERE m.role = 'user' GROUP BY c.user_id) q
+                   ON q.user_id = u.user_id
             ORDER BY CASE u.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
                      u.created_at DESC
             """
@@ -162,6 +182,101 @@ def set_status(target: str, status: str, actor: str) -> str | None:
         if status != "approved":
             conn.execute("UPDATE users SET role='user' WHERE user_id=?", (target,))
         _audit(conn, actor, f"status:{status}", target, "")
+    return None
+
+
+def set_status_many(targets: list[str], status: str, actor: str) -> tuple[list[str], list[str]]:
+    """Change several people at once. Returns (changed, error messages); people who
+    already have that status are skipped silently."""
+    done, errors = [], []
+    with _connect() as conn:
+        current = {r["user_id"]: r["status"] for r in conn.execute("SELECT user_id, status FROM users")}
+    for t in dict.fromkeys(targets):
+        if t not in current:
+            errors.append(f"{t}: no such user.")
+            continue
+        if current[t] == status:
+            continue
+        err = set_status(t, status, actor)
+        if err:
+            errors.append(f"{t}: {err}")
+        else:
+            done.append(t)
+    return done, errors
+
+
+def set_role_many(targets: list[str], role: str, actor: str) -> tuple[list[str], list[str]]:
+    done, errors = [], []
+    with _connect() as conn:
+        current = {r["user_id"]: r["role"] for r in conn.execute("SELECT user_id, role FROM users")}
+    for t in dict.fromkeys(targets):
+        if current.get(t) == role:
+            continue
+        err = set_role(t, role, actor)
+        if err:
+            errors.append(f"{t}: {err}")
+        else:
+            done.append(t)
+    return done, errors
+
+
+EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[A-Za-z]{2,}$")
+
+
+def parse_emails(text: str) -> tuple[list[str], list[str]]:
+    """Addresses from pasted text (one per line, or separated by commas,
+    semicolons or spaces; "Name <a@b.org>" works too). Returns (valid, invalid),
+    lower-cased, without duplicates, in the order given."""
+    valid, invalid = [], []
+    for part in re.split(r"[\s,;]+", re.sub(r"[<>\"'()]", " ", text or "")):
+        p = part.strip().strip(".:").lower()
+        if "@" not in p:
+            continue  # empty, or a word of a display name
+        target = valid if EMAIL_RE.match(p) else invalid
+        if p not in valid and p not in invalid:
+            target.append(p)
+    return valid, invalid
+
+
+def preapprove(emails: list[str], role: str, actor: str, note: str = "") -> dict:
+    """Approve addresses before their first sign-in. New addresses get a row
+    with no last_seen; pending or blocked users are approved. Returns lists:
+    added, approved (already known, now approved), unchanged (already approved)."""
+    if role not in ROLES:
+        raise ValueError("Unknown role.")
+    out = {"added": [], "approved": [], "unchanged": []}
+    note = (note or "").strip()[:200]
+    ts = _now()
+    with _connect() as conn:
+        for email in emails:
+            row = conn.execute("SELECT * FROM users WHERE lower(user_id) = lower(?)", (email,)).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO users (user_id, status, role, created_at, last_seen, decided_by, "
+                    "decided_at, note) VALUES (?, 'approved', ?, ?, NULL, ?, ?, ?)",
+                    (email, role, ts, actor, ts, "pre-approved" + (f": {note}" if note else "")))
+                _audit(conn, actor, "preapprove", email, f"role {role}" + (f"; {note}" if note else ""))
+                out["added"].append(email)
+            elif row["status"] != "approved":
+                conn.execute("UPDATE users SET status='approved', decided_by=?, decided_at=? WHERE user_id=?",
+                             (actor, ts, row["user_id"]))
+                _audit(conn, actor, "status:approved", row["user_id"], "pre-approval list")
+                out["approved"].append(row["user_id"])
+            else:
+                out["unchanged"].append(row["user_id"])
+    return out
+
+
+def remove_preapproval(target: str, actor: str) -> str | None:
+    """Withdraw a pre-approval that has not been used yet."""
+    with _connect() as conn:
+        row = conn.execute("SELECT last_seen FROM users WHERE user_id=?", (target,)).fetchone()
+        if row is None:
+            return "No such user."
+        if row["last_seen"] is not None:
+            return "This person has already signed in. Block them instead."
+        conn.execute("DELETE FROM users WHERE user_id=?", (target,))
+        _audit(conn, actor, "preapprove:remove", target, "")
     return None
 
 
@@ -226,6 +341,15 @@ def recent_audit(limit: int = 200) -> list[dict]:
         rows = conn.execute(
             "SELECT ts, actor, action, target, detail FROM audit_log ORDER BY id DESC LIMIT ?",
             (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def audit_for(user_id: str, limit: int = 15) -> list[dict]:
+    """Recent activity log entries about one person, or made by them."""
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT ts, actor, action, target, detail FROM audit_log WHERE target = ? OR actor = ? "
+            "ORDER BY id DESC LIMIT ?", (user_id, user_id, limit)).fetchall()
     return [dict(r) for r in rows]
 
 

@@ -12,6 +12,7 @@ provider-specific objects.
     base_url    endpoint ("" = the provider's default)
     api_key     the decrypted key, held in memory only
     model, temperature, max_tokens, effort, claude_fallbacks
+                (effort "think" on a local model turns Qwen3 thinking on)
 
 Connection types
 ----------------
@@ -205,7 +206,9 @@ def _openai_kwargs(llm: dict, messages: list[dict], max_tokens: int, temperature
     if temperature is not None:
         kw["temperature"] = temperature
     if t == "local":
-        kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}  # Qwen3
+        # Qwen3: thinking only for streamed answers of a model the admin set to
+        # "Think"; helper calls (query rewrite, titles) stay fast and plain.
+        kw["extra_body"] = {"chat_template_kwargs": {"enable_thinking": bool(stream and thinks(llm))}}
     if stream and t in ("local", "openai"):
         kw["stream_options"] = {"include_usage": True}
     return kw
@@ -223,12 +226,71 @@ def _create_with_temperature_retry(client, kw):
         raise
 
 
+THINK_EFFORT = "think"       # connection_models.effort value that turns thinking on (local models)
+THINK_MIN_TOKENS = 6000      # thinking counts toward max_tokens; leave room for the answer
+
+
+def thinks(llm: dict) -> bool:
+    return llm.get("type") == "local" and llm.get("effort") == THINK_EFFORT
+
+
+def strip_thinking(chunks: Iterator[str], meta: dict) -> Iterator[str]:
+    """Drop a leading <think>...</think> block from a text stream, so users only
+    see the answer. Text that does not start with <think> passes through as is."""
+    buf, state = "", "start"
+    for piece in chunks:
+        if state == "answer":
+            yield piece
+            continue
+        if state == "after":  # skip the blank lines between </think> and the answer
+            piece = piece.lstrip()
+            if piece:
+                state = "answer"
+                yield piece
+            continue
+        buf += piece
+        if state == "start":
+            head = buf.lstrip()
+            if len(head) < len("<think>") and "<think>".startswith(head):
+                continue  # not sure yet
+            if not head.startswith("<think>"):
+                state = "answer"
+                yield buf
+                buf = ""
+                continue
+            state = "thinking"
+        if state == "thinking":
+            end = buf.find("</think>")
+            if end < 0:
+                continue
+            meta["thinking_chars"] = end
+            rest = buf[end + len("</think>"):].lstrip()
+            state, buf = ("answer", "") if rest else ("after", "")
+            if rest:
+                yield rest
+    if state == "start" and buf:
+        yield buf  # short reply that never became an answer or a think block
+    # state "thinking" at the end = the answer ran out of tokens while thinking: nothing to show
+
+
 def _openai_stream(llm: dict, messages: list[dict], meta: dict) -> Iterator[str]:
+    if thinks(llm):
+        yield from strip_thinking(_openai_stream_raw(llm, messages, meta), meta)
+    else:
+        yield from _openai_stream_raw(llm, messages, meta)
+
+
+def _openai_stream_raw(llm: dict, messages: list[dict], meta: dict) -> Iterator[str]:
     client = _openai_client(llm)
-    kw = _openai_kwargs(llm, messages, int(llm.get("max_tokens") or 4096), llm.get("temperature"), True)
+    max_tokens = int(llm.get("max_tokens") or 4096)
+    if thinks(llm):
+        max_tokens = max(max_tokens, THINK_MIN_TOKENS)
+    kw = _openai_kwargs(llm, messages, max_tokens, llm.get("temperature"), True)
     stream = _create_with_temperature_retry(client, kw)
     for chunk in stream:
         if chunk.choices:
+            # vLLM started with a reasoning parser puts the thinking in
+            # delta.reasoning_content; only the answer (content) is passed on.
             delta = chunk.choices[0].delta.content
             if delta:
                 yield delta
